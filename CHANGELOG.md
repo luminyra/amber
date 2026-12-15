@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+Released as `v0.2.0`.
+
+### Changed
+
+- The root module no longer imports modernc.org/sqlite. `Open` uses the driver registered as `sqlite`, so programs import one, such as `import _ "modernc.org/sqlite"`. The tests still use modernc.org/sqlite.
+
 ## [0.1.0] - 2026-12-15
 
 Released as `v0.1.0`.

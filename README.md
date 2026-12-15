@@ -9,7 +9,7 @@ cases. Tests use temporary SQLite files and no API keys.
 
 <p align="center"><img src="https://images.luminyra.dev/luminyra/github/amber/cover.webp" alt="A red fern frond lies inside a polished piece of amber." width="640"></p>
 
-Open one Store per dedicated file in a private directory. Cask applies embedded
+Amber needs a SQLite driver registered as `sqlite`. Import one in your program, such as `import _ "modernc.org/sqlite"`; amber itself depends on no third-party module. Open one Store per dedicated file in a private directory. Cask applies embedded
 migrations on Open. Use :memory: for a temporary store. Stop writers and close
 the Store before backing up or restoring the database. Roll back binaries with
 a compatible schema. Before serving a restored backup, reapply newer access

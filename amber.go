@@ -18,7 +18,6 @@ import (
 
 	"github.com/luminyra/cask"
 	"github.com/luminyra/lore"
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -67,6 +66,10 @@ type candidate struct {
 var migrations embed.FS
 
 // Open owns one dedicated SQLite database. Use one shared Store per file.
+// Open uses the database/sql driver registered as "sqlite": import one,
+// such as modernc.org/sqlite, in the program:
+//
+//	import _ "modernc.org/sqlite"
 func Open(ctx context.Context, path string) (*Store, error) {
 	if path == "" {
 		return nil, ErrInvalid
