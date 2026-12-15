@@ -16,7 +16,7 @@ func Example() {
 		panic(err)
 	}
 	defer s.Close()
-	sc := Scope{"aha", Project, "db"}
+	sc := Scope{"docs", Project, "db"}
 	f := Fact{Key: "database", Source: "chat-1", Text: "项目使用 MySQL", Visible: []string{"alice", "bob"}}
 	v, err := s.Remember(ctx, sc, f)
 	if err != nil {
