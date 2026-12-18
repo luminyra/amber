@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Store.Close`, and `Open` when it fails after opening the database, close the SQLite pool instead of leaking it.
+
 ## [0.2.0] - 2026-12-15
 
 Released as `v0.2.0`.

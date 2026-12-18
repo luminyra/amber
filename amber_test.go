@@ -54,6 +54,19 @@ func Example() {
 	// 0
 }
 
+func TestCloseClosesPool(t *testing.T) {
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "facts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Pool().Ping(); err == nil {
+		t.Fatal("pool still open after Close")
+	}
+}
+
 func TestFacts(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "facts.db")

@@ -93,13 +93,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		err = s.Rebuild(ctx)
 	}
 	if err != nil {
-		db.Close()
+		pool.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+// Close closes the database. cask.New leaves the pool to its caller, so
+// Close closes the pool Open opened.
+func (s *Store) Close() error { return s.db.Pool().Close() }
 
 func valid(v string) bool { return strings.TrimSpace(v) != "" && utf8.ValidString(v) }
 func hash(v any) string {
