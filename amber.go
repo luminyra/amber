@@ -20,12 +20,17 @@ import (
 	"github.com/luminyra/lore"
 )
 
+// Scope kinds. A Scope's Kind must be one of these.
 const (
+	// Personal facts belong to one end user.
 	Personal = "personal"
-	Agent    = "agent"
-	Project  = "project"
+	// Agent facts belong to one agent.
+	Agent = "agent"
+	// Project facts belong to one project shared by its members.
+	Project = "project"
 )
 
+// Errors returned by Store methods. Compare with errors.Is.
 var (
 	ErrInvalid   = errors.New("amber: invalid input")
 	ErrConflict  = errors.New("amber: stale version or reused event")
@@ -33,23 +38,37 @@ var (
 	ErrPending   = errors.New("amber: conflicting source requires confirmation")
 )
 
+// Scope names whose facts a call reads or writes: the App, a Kind
+// ([Personal], [Agent] or [Project]) and the owner's ID within that kind.
 type Scope struct{ App, Kind, ID string }
+
+// Fact is one remembered statement. Key identifies it within a Scope, Source
+// names the event that produced it (a reused Source is rejected), Visible
+// lists the principals Recall returns it to, and a non-zero Expires hides it
+// from Recall from that instant on.
 type Fact struct {
 	Key, Source, Text string
 	Visible           []string
 	Expires           time.Time
 }
 
+// Fragment is a fact returned by Recall, trimmed to the remaining budget.
+// Version is the value to pass to Correct or Forget.
 type Fragment struct {
 	Scope             Scope
 	Key, Source, Text string
 	Version           int64
 }
 
+// Extractor turns free text, such as a conversation turn, into facts to
+// Remember. Amber never calls it: it fixes the shape for host-provided
+// implementations, which typically wrap a model, so they can be swapped.
 type Extractor interface {
 	Extract(context.Context, string) ([]Fact, error)
 }
 
+// Store holds facts in one SQLite database with a private in-memory search
+// index. It is safe for concurrent use. Create one with [Open].
 type Store struct {
 	mu     sync.RWMutex
 	db     *cask.DB
@@ -123,6 +142,9 @@ func (s *Store) Remember(ctx context.Context, sc Scope, f Fact) (int64, error) {
 	return s.write(ctx, sc, f, 0)
 }
 
+// Correct writes f at f.Key when the stored version equals expected, which
+// also confirms a pending alternative recorded from the same Source, and
+// returns the new version. A stale expected version returns ErrConflict.
 func (s *Store) Correct(ctx context.Context, sc Scope, f Fact, expected int64) (int64, error) {
 	if expected <= 0 {
 		return 0, ErrInvalid
@@ -221,7 +243,11 @@ func (s *Store) Forget(ctx context.Context, sc Scope, key string, expected int64
 		if err != nil {
 			return err
 		}
-		if n, err := r.RowsAffected(); err != nil || n != 1 {
+		n, err := r.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
 			return ErrConflict
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE events SET candidate=NULL WHERE scope=? AND name=?", ns, key)

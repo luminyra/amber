@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-20
+
+Released as `v0.2.2`.
+
+### Fixed
+
+- `Forget` returns the database error when the affected row count cannot be read, instead of reporting it as `ErrConflict`.
+- Document the exported constants, types and `Correct`, including what `Extractor` is for: a shape for host-provided extractors, which amber never calls.
+
 ## [0.2.1] - 2026-12-18
 
 Released as `v0.2.1`.
