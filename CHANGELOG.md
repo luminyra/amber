@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** remove the interface `Extractor`, which amber never called. A host that extracts facts from text declares the interface it needs: `interface { Extract(context.Context, string) ([]amber.Fact, error) }`.
+
 ## [0.2.2] - 2026-12-20
 
 Released as `v0.2.2`.

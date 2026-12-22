@@ -60,13 +60,6 @@ type Fragment struct {
 	Version           int64
 }
 
-// Extractor turns free text, such as a conversation turn, into facts to
-// Remember. Amber never calls it: it fixes the shape for host-provided
-// implementations, which typically wrap a model, so they can be swapped.
-type Extractor interface {
-	Extract(context.Context, string) ([]Fact, error)
-}
-
 // Store holds facts in one SQLite database with a private in-memory search
 // index. It is safe for concurrent use. Create one with [Open].
 type Store struct {

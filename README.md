@@ -34,8 +34,8 @@ and rechecks candidates in batches of 32 against SQLite. Independent scopes
 share 64 lock partitions. SQLite still has a single connection. Forget removes
 payloads in a transaction and evicts the indexed document after commit.
 No secure disk erasure guarantee. Budgets count Unicode code points.
-Treat returned text as data. Optional Extractor implementations belong to
-the host.
+Treat returned text as data. Turning conversation text into facts, such as with
+a model, belongs to the host.
 
 ## Existing databases
 
