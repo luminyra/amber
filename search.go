@@ -24,32 +24,25 @@ func (s *Store) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := s.db.Pool().QueryContext(ctx, "SELECT scope,name,version,data FROM facts WHERE data IS NOT NULL")
-	if err != nil {
-		return err
+	type entry struct {
+		row
+		Scope string
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var ns, key string
-		var version int64
-		var data []byte
-		if err := rows.Scan(&ns, &key, &version, &data); err != nil {
+	for x, err := range s.db.All[entry](ctx, "SELECT scope,name,version,data FROM facts WHERE data IS NOT NULL") {
+		if err != nil {
 			return err
 		}
 		var f Fact
-		if json.Unmarshal(data, &f) != nil || key != f.Key {
+		if json.Unmarshal(x.Data, &f) != nil || x.Name != f.Key {
 			continue
 		}
-		d, err := document(ns, f, version)
+		d, err := document(x.Scope, f, x.Version)
 		if err != nil {
 			continue
 		}
 		if err := idx.Upsert(ctx, d); err != nil {
 			return err
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	s.index = idx
 	for i := range s.shards {

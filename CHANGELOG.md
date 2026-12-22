@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Queries go through cask's `Get`, `All` and `Exec` instead of its raw transaction and pool, so database errors carry cask's `cask: query` or `cask: exec` prefix; `errors.Is` still finds the driver's error.
+
 ### Removed
 
 - **Breaking:** remove the interface `Extractor`, which amber never called. A host that extracts facts from text declares the interface it needs: `interface { Extract(context.Context, string) ([]amber.Fact, error) }`.

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/luminyra/cask"
 	"github.com/luminyra/lore"
 )
 
@@ -54,6 +55,13 @@ type record struct {
 	version int64
 }
 
+// row is a stored fact or candidate.
+type row struct {
+	Name    string
+	Version int64
+	Data    []byte
+}
+
 // Load one bounded group and keep ranking decisions separate from SQL order.
 func (s *Store) load(ctx context.Context, ns string, keys []string) (map[string]record, error) {
 	out := make(map[string]record, len(keys))
@@ -61,24 +69,19 @@ func (s *Store) load(ctx context.Context, ns string, keys []string) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Pool().QueryContext(ctx, `SELECT name,version,data FROM facts WHERE scope=? AND name IN (SELECT value FROM json_each(?)) AND data IS NOT NULL`, ns, string(encoded))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		var data []byte
-		var r record
-		if err := rows.Scan(&key, &r.version, &data); err != nil {
+	rows := s.db.All[row](ctx, `SELECT name,version,data FROM facts WHERE scope=@scope AND name IN (SELECT value FROM json_each(@names)) AND data IS NOT NULL`,
+		cask.Args{"scope": ns, "names": string(encoded)})
+	for x, err := range rows {
+		if err != nil {
 			return nil, err
 		}
-		if json.Unmarshal(data, &r.fact) != nil || r.fact.Key != key {
+		r := record{version: x.Version}
+		if json.Unmarshal(x.Data, &r.fact) != nil || r.fact.Key != x.Name {
 			continue
 		}
-		out[key] = r
+		out[x.Name] = r
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) flush(ctx context.Context, p *shard, ns string) error {
@@ -122,23 +125,21 @@ type InvalidRecord struct {
 
 // Inspect scans legacy facts and candidates without changing the SQLite source.
 func (s *Store) Inspect(ctx context.Context) ([]InvalidRecord, error) {
-	rows, err := s.db.Pool().QueryContext(ctx, `SELECT scope,name,version,data,0 FROM facts WHERE data IS NOT NULL UNION ALL SELECT scope,name,version,candidate,1 FROM events WHERE candidate IS NOT NULL`)
-	if err != nil {
-		return nil, err
+	type entry struct {
+		row
+		Scope   string
+		Pending bool
 	}
-	defer rows.Close()
 	var out []InvalidRecord
-	for rows.Next() {
-		var x InvalidRecord
-		var data []byte
-		var f Fact
-		if err := rows.Scan(&x.Namespace, &x.Key, &x.Version, &data, &x.Pending); err != nil {
+	for x, err := range s.db.All[entry](ctx, `SELECT scope,name,version,data,0 AS pending FROM facts WHERE data IS NOT NULL UNION ALL SELECT scope,name,version,candidate,1 FROM events WHERE candidate IS NOT NULL`) {
+		if err != nil {
 			return nil, err
 		}
-		decode := json.Unmarshal(data, &f)
-		if _, err := document(x.Namespace, f, x.Version); err != nil || decode != nil || x.Key != f.Key {
-			out = append(out, x)
+		var f Fact
+		decode := json.Unmarshal(x.Data, &f)
+		if _, err := document(x.Scope, f, x.Version); err != nil || decode != nil || x.Name != f.Key {
+			out = append(out, InvalidRecord{x.Scope, x.Name, x.Version, x.Pending})
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }

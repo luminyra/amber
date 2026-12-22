@@ -105,3 +105,23 @@ func BenchmarkInspect(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkCorrectFile writes to a file, as programs do; BenchmarkUpdateRecall
+// uses memory, where the cost of a statement is not hidden by the disk.
+func BenchmarkCorrectFile(b *testing.B) {
+	s, err := Open(b.Context(), filepath.Join(b.TempDir(), "facts.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	sc := fill(b, s, 1)
+	f := Fact{Key: "key0", Text: "hello", Visible: []string{"bob"}}
+	v := int64(1)
+	b.ReportAllocs()
+	for b.Loop() {
+		f.Source = fmt.Sprint("correct", v)
+		if v, err = s.Correct(b.Context(), sc, f, v); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

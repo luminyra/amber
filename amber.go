@@ -166,27 +166,33 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (in
 	var v int64
 	var pending, changed bool
 	err = s.db.Tx(ctx, func(ctx context.Context) error {
-		tx := s.db.TxOf(ctx)
-		var deleted bool
-		err := tx.QueryRowContext(ctx, "SELECT version,data IS NULL FROM facts WHERE scope=? AND name=?", ns, f.Key).Scan(&v, &deleted)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		type current struct {
+			Version int64
+			Deleted bool
+		}
+		fact, err := s.db.Get[current](ctx, "SELECT version,data IS NULL AS deleted FROM facts WHERE scope=@scope AND name=@name", cask.Args{"scope": ns, "name": f.Key})
+		if err != nil && !errors.Is(err, cask.ErrNotFound) {
 			return err
 		}
-		if deleted {
+		if fact.Deleted {
 			return ErrForgotten
 		}
-		var prev []byte
-		var seen int64
-		err = tx.QueryRowContext(ctx, "SELECT digest,version,candidate IS NOT NULL FROM events WHERE scope=? AND source=?", ns, f.Source).Scan(&prev, &seen, &pending)
+		v = fact.Version
+		type event struct {
+			Digest  []byte
+			Version int64
+			Pending bool
+		}
+		seen, err := s.db.Get[event](ctx, "SELECT digest,version,candidate IS NOT NULL AS pending FROM events WHERE scope=@scope AND source=@source", cask.Args{"scope": ns, "source": f.Source})
 		if err == nil {
-			if !slices.Equal(prev, digest[:]) {
+			if !slices.Equal(seen.Digest, digest[:]) {
 				return ErrConflict
 			}
-			if !pending || expected == 0 {
-				v = seen
+			if !seen.Pending || expected == 0 {
+				v, pending = seen.Version, seen.Pending
 				return nil
 			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else if !errors.Is(err, cask.ErrNotFound) {
 			return err
 		}
 		pending = expected == 0 && v > 0
@@ -198,13 +204,15 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (in
 			candidate = body
 		} else {
 			v++
-			_, err = tx.ExecContext(ctx, `INSERT INTO facts VALUES(?,?,?,?) ON CONFLICT(scope,name) DO UPDATE SET version=excluded.version,data=excluded.data`, ns, f.Key, v, body)
+			_, err = s.db.Exec(ctx, `INSERT INTO facts VALUES(@scope,@name,@version,@data) ON CONFLICT(scope,name) DO UPDATE SET version=excluded.version,data=excluded.data`,
+				cask.Args{"scope": ns, "name": f.Key, "version": v, "data": body})
 			if err != nil {
 				return err
 			}
 			changed = true
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO events VALUES(?,?,?,?,?,?) ON CONFLICT(scope,source) DO UPDATE SET version=excluded.version,candidate=excluded.candidate`, ns, f.Source, f.Key, digest[:], v, candidate)
+		_, err = s.db.Exec(ctx, `INSERT INTO events VALUES(@scope,@source,@name,@digest,@version,@candidate) ON CONFLICT(scope,source) DO UPDATE SET version=excluded.version,candidate=excluded.candidate`,
+			cask.Args{"scope": ns, "source": f.Source, "name": f.Key, "digest": digest[:], "version": v, "candidate": candidate})
 		return err
 	})
 	if err != nil {
@@ -231,8 +239,8 @@ func (s *Store) Forget(ctx context.Context, sc Scope, key string, expected int64
 	part.Lock()
 	defer part.Unlock()
 	err = s.db.Tx(ctx, func(ctx context.Context) error {
-		tx := s.db.TxOf(ctx)
-		r, err := tx.ExecContext(ctx, "UPDATE facts SET data=NULL,version=version+1 WHERE scope=? AND name=? AND version=? AND data IS NOT NULL", ns, key, expected)
+		r, err := s.db.Exec(ctx, "UPDATE facts SET data=NULL,version=version+1 WHERE scope=@scope AND name=@name AND version=@version AND data IS NOT NULL",
+			cask.Args{"scope": ns, "name": key, "version": expected})
 		if err != nil {
 			return err
 		}
@@ -243,7 +251,7 @@ func (s *Store) Forget(ctx context.Context, sc Scope, key string, expected int64
 		if n != 1 {
 			return ErrConflict
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE events SET candidate=NULL WHERE scope=? AND name=?", ns, key)
+		_, err = s.db.Exec(ctx, "UPDATE events SET candidate=NULL WHERE scope=@scope AND name=@name", cask.Args{"scope": ns, "name": key})
 		return err
 	})
 	if err == nil {
