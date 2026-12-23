@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+Released as `v0.3.0`.
+
 ### Changed
 
 - Queries go through cask's `Get`, `All` and `Exec` instead of its raw transaction and pool, so database errors carry cask's `cask: query` or `cask: exec` prefix; `errors.Is` still finds the driver's error.
