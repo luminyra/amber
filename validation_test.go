@@ -67,7 +67,10 @@ func TestLegacyInvalid(t *testing.T) {
 	bad := f
 	bad.Visible = []string{strings.Repeat("x", 257)}
 	body, _ := json.Marshal(bad)
-	if _, err = s.db.Pool().Exec("INSERT INTO facts VALUES(?,?,1,?)", ns, bad.Key, body); err != nil {
+	if _, err = s.db.Pool().Exec("INSERT INTO facts(scope,name,version,data) VALUES(?,?,1,?)", ns, bad.Key, body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Pool().Exec("INSERT INTO scopes VALUES(?,1)", ns); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -87,11 +90,10 @@ func TestLegacyInvalid(t *testing.T) {
 	if err != nil || len(issues) != 1 || issues[0].Key != "k" {
 		t.Fatal(issues, err)
 	}
-	old := s.index
 	if _, err := s.Correct(ctx, a, f, 1); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := s.Recall(ctx, a, "bob", "hello", 100); err != nil || len(r) != 1 || s.index != old {
+	if r, err := s.Recall(ctx, a, "bob", "hello", 100); err != nil || len(r) != 1 {
 		t.Fatal(r, err)
 	}
 	if issues, err := s.Inspect(ctx); err != nil || len(issues) != 0 {
@@ -166,21 +168,16 @@ func TestIndependentScopes(t *testing.T) {
 	defer s.Close()
 	a, b := Scope{"a", Project, "p"}, Scope{"b", Project, "p"}
 	na, _ := a.Namespace()
-	nb, _ := b.Namespace()
-	for s.partition(na) == s.partition(nb) {
-		b.ID += "p"
-		nb, _ = b.Namespace()
-	}
 	f := Fact{Key: "k", Source: "start", Text: "hello", Visible: []string{"bob"}}
 	for _, scope := range []Scope{a, b} {
 		if _, err = s.Remember(ctx, scope, f); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// A busy project should not make another shard wait for its index.
-	busy := s.partition(na)
-	busy.Lock()
-	defer busy.Unlock()
+	// A busy project should not make another one wait.
+	busy := s.view(na)
+	busy.mu.Lock()
+	defer busy.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
 		rows, e := s.Recall(ctx, b, "bob", "hello", 50)
@@ -197,7 +194,7 @@ func TestIndependentScopes(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("cross-project wait")
 	}
-	if len(busy.dirty[na]) != 1 {
-		t.Fatal("unrelated changes flushed")
+	if len(busy.items) != 0 {
+		t.Fatal("read an unrelated scope")
 	}
 }

@@ -1,15 +1,14 @@
-// Package amber stores scoped facts in SQLite. Lore supplies disposable search candidates.
+// Package amber stores scoped facts in SQLite or PostgreSQL: what an agent
+// remembers, with where it came from, who may see it, and its earlier
+// versions.
 package amber
 
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +35,8 @@ var (
 	ErrConflict  = errors.New("amber: stale version or reused event")
 	ErrForgotten = errors.New("amber: deleted fact")
 	ErrPending   = errors.New("amber: conflicting source requires confirmation")
+	ErrNotFound  = errors.New("amber: no such fact or candidate")
+	ErrRejected  = errors.New("amber: rejected before")
 )
 
 // Scope names whose facts a call reads or writes: the App, a Kind
@@ -44,12 +45,25 @@ type Scope struct{ App, Kind, ID string }
 
 // Fact is one remembered statement. Key identifies it within a Scope, Source
 // names the event that produced it (a reused Source is rejected), Visible
-// lists the principals Recall returns it to, and a non-zero Expires hides it
-// from Recall from that instant on.
+// lists the principals that searches return it to, and a non-zero Expires
+// hides it from them from that instant on.
 type Fact struct {
 	Key, Source, Text string
 	Visible           []string
 	Expires           time.Time
+	// Kind is a label of the host's choosing, such as "decision", that
+	// searches can filter by.
+	Kind string `json:",omitempty"`
+}
+
+// Entry is a stored fact. Version is the value to pass to Correct or Forget.
+type Entry struct {
+	Scope Scope
+	Fact
+	Version int64
+	// Updated is when this version was written. It is zero for facts that
+	// amber before v0.4.0 stored.
+	Updated time.Time
 }
 
 // Fragment is a fact returned by Recall, trimmed to the remaining budget.
@@ -60,60 +74,59 @@ type Fragment struct {
 	Version           int64
 }
 
-// Store holds facts in one SQLite database with a private in-memory search
-// index. It is safe for concurrent use. Create one with [Open].
+// Options configure a [Store].
+type Options struct {
+	// Prefix starts the names of the tables of a store from [New],
+	// "amber_" by default, optionally with a schema, such as "agents.amber_".
+	Prefix string
+	// Embedder adds search by meaning. Nil searches by words alone.
+	Embedder lore.Embedder
+	// Model names the embedding model. Vectors are kept with their facts
+	// and made again when the name changes. Required with an Embedder.
+	Model string
+	// MinSimilarity is the least cosine similarity for a fact that shares no
+	// word with the query, 0.4 by default. The right value depends on the
+	// embedding model.
+	MinSimilarity float64
+	// OnError is told when the Embedder fails. The search goes on by words.
+	OnError func(error)
+	// Now returns the current time. Nil is time.Now.
+	Now func() time.Time
+}
+
+// Store holds facts in a database. Searches run on a copy of the scope in
+// memory, which is brought up to date first, so a search sees what any
+// process has written. It is safe for concurrent use. Create one with
+// [Open] or [New].
 type Store struct {
-	mu     sync.RWMutex
-	db     *cask.DB
-	index  *lore.Index
-	shards [64]shard
+	db                               *cask.DB
+	opts                             Options
+	owned                            bool
+	scopes, facts, events, revisions string
+
+	mu    sync.Mutex
+	views map[string]*view
 }
 
-type candidate struct {
-	Namespace, Key string
-	Version        int64
+func newStore(db *cask.DB, prefix string, o Options) *Store {
+	if o.MinSimilarity == 0 {
+		o.MinSimilarity = 0.4
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	return &Store{db: db, opts: o, views: map[string]*view{},
+		scopes: prefix + "scopes", facts: prefix + "facts", events: prefix + "events", revisions: prefix + "revisions"}
 }
 
-//go:embed migrations/*.sql
-var migrations embed.FS
-
-// Open owns one dedicated SQLite database. Use one shared Store per file.
-// Open uses the database/sql driver registered as "sqlite": import one,
-// such as modernc.org/sqlite, in the program:
-//
-//	import _ "modernc.org/sqlite"
-func Open(ctx context.Context, path string) (*Store, error) {
-	if path == "" {
-		return nil, ErrInvalid
+// Close closes the database if [Open] opened it. That of [New] belongs to
+// the caller.
+func (s *Store) Close() error {
+	if !s.owned {
+		return nil
 	}
-	pool, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	pool.SetMaxOpenConns(1)
-	db, err := cask.New(pool, cask.Config{Dialect: cask.SQLite})
-	if err != nil {
-		pool.Close()
-		return nil, err
-	}
-	schema, err := fs.Sub(migrations, "migrations")
-	if err == nil {
-		err = db.Migrate(ctx, schema)
-	}
-	s := &Store{db: db}
-	if err == nil {
-		err = s.Rebuild(ctx)
-	}
-	if err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return s, nil
+	return s.db.Pool().Close()
 }
-
-// Close closes the database. cask.New leaves the pool to its caller, so
-// Close closes the pool Open opened.
-func (s *Store) Close() error { return s.db.Pool().Close() }
 
 func valid(v string) bool { return strings.TrimSpace(v) != "" && utf8.ValidString(v) }
 func hash(v any) string {
@@ -130,27 +143,67 @@ func (sc Scope) Namespace() (string, error) {
 	return "amber/" + hash(sc), nil
 }
 
-// Remember treats a second distinct source for an existing key as a candidate.
+// check reports whether f can be stored, by the limits of a lore document.
+func check(ns string, f Fact) error {
+	if !valid(f.Key) || !valid(f.Source) || !valid(f.Text) || len(f.Visible) == 0 || len(f.Kind) > 64 || !utf8.ValidString(f.Kind) {
+		return ErrInvalid
+	}
+	for _, reader := range f.Visible {
+		if !valid(reader) || reader == lore.Public {
+			return ErrInvalid
+		}
+	}
+	// PostgreSQL text cannot hold a NUL.
+	if strings.ContainsRune(f.Source, 0) || len(f.Source) > lore.MaxValueBytes {
+		return ErrInvalid
+	}
+	d := lore.Document{Namespace: ns, ID: hash(f.Key), Text: f.Text, Access: f.Visible, Metadata: map[string]string{"key": f.Key}}
+	if d.Validate() != nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// Remember stores a new fact and returns its version. A second distinct
+// source for an existing key is kept as a candidate instead, and returns
+// ErrPending with the current version.
 func (s *Store) Remember(ctx context.Context, sc Scope, f Fact) (int64, error) {
-	return s.write(ctx, sc, f, 0)
+	return s.write(ctx, sc, f, 0, remember)
 }
 
 // Correct writes f at f.Key when the stored version equals expected, which
 // also confirms a pending alternative recorded from the same Source, and
 // returns the new version. A stale expected version returns ErrConflict.
+// [Store.History] keeps the version before.
 func (s *Store) Correct(ctx context.Context, sc Scope, f Fact, expected int64) (int64, error) {
 	if expected <= 0 {
 		return 0, ErrInvalid
 	}
-	return s.write(ctx, sc, f, expected)
+	return s.write(ctx, sc, f, expected, correct)
 }
 
-func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (int64, error) {
+type mode int
+
+const (
+	remember mode = iota // a new fact, or a candidate if the key exists
+	correct              // the next version, also from a candidate
+	propose              // a candidate in any case
+)
+
+// lock counts a change of the scope and returns its number. It is the first
+// statement of every writing transaction: it makes the writers of a scope
+// wait for one another, so whoever sees a change sees all those before it.
+func (s *Store) lock(ctx context.Context, ns string) (int64, error) {
+	return s.db.Get[int64](ctx, `INSERT INTO `+s.scopes+` (scope, seq) VALUES (@scope, 1)
+ON CONFLICT (scope) DO UPDATE SET seq = `+s.scopes+`.seq + 1 RETURNING seq`, cask.Args{"scope": ns})
+}
+
+func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64, m mode) (int64, error) {
 	ns, err := sc.Namespace()
 	if err != nil {
 		return 0, err
 	}
-	if _, err := document(ns, f, 1); err != nil {
+	if err := check(ns, f); err != nil {
 		return 0, err
 	}
 	body, err := json.Marshal(f)
@@ -158,19 +211,19 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (in
 		return 0, ErrInvalid
 	}
 	digest := sha256.Sum256(body)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	part := s.partition(ns)
-	part.Lock()
-	defer part.Unlock()
 	var v int64
-	var pending, changed bool
+	var pending bool
 	err = s.db.Tx(ctx, func(ctx context.Context) error {
+		seq, err := s.lock(ctx, ns)
+		if err != nil {
+			return err
+		}
 		type current struct {
 			Version int64
 			Deleted bool
 		}
-		fact, err := s.db.Get[current](ctx, "SELECT version,data IS NULL AS deleted FROM facts WHERE scope=@scope AND name=@name", cask.Args{"scope": ns, "name": f.Key})
+		fact, err := s.db.Get[current](ctx, `SELECT version, data IS NULL AS deleted FROM `+s.facts+` WHERE scope = @scope AND name = @name`,
+			cask.Args{"scope": ns, "name": f.Key})
 		if err != nil && !errors.Is(err, cask.ErrNotFound) {
 			return err
 		}
@@ -183,36 +236,50 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (in
 			Version int64
 			Pending bool
 		}
-		seen, err := s.db.Get[event](ctx, "SELECT digest,version,candidate IS NOT NULL AS pending FROM events WHERE scope=@scope AND source=@source", cask.Args{"scope": ns, "source": f.Source})
+		seen, err := s.db.Get[event](ctx, `SELECT digest, version, candidate IS NOT NULL AS pending FROM `+s.events+` WHERE scope = @scope AND source = @source`,
+			cask.Args{"scope": ns, "source": f.Source})
 		if err == nil {
-			if !slices.Equal(seen.Digest, digest[:]) {
+			switch {
+			case !slices.Equal(seen.Digest, digest[:]):
 				return ErrConflict
-			}
-			if !seen.Pending || expected == 0 {
+			case seen.Version < 0: // see Reject
+				return ErrRejected
+			case !seen.Pending || m != correct:
 				v, pending = seen.Version, seen.Pending
 				return nil
 			}
 		} else if !errors.Is(err, cask.ErrNotFound) {
 			return err
 		}
-		pending = expected == 0 && v > 0
+		if m == propose {
+			if known, err := s.proposed(ctx, ns, f, v); err != nil || known {
+				pending = known
+				return err
+			}
+		}
+		pending = m == propose || m == remember && v > 0
 		if !pending && v != expected {
 			return ErrConflict
 		}
+		now := s.opts.Now().UnixMicro()
 		var candidate []byte
 		if pending {
 			candidate = body
 		} else {
 			v++
-			_, err = s.db.Exec(ctx, `INSERT INTO facts VALUES(@scope,@name,@version,@data) ON CONFLICT(scope,name) DO UPDATE SET version=excluded.version,data=excluded.data`,
-				cask.Args{"scope": ns, "name": f.Key, "version": v, "data": body})
-			if err != nil {
+			args := cask.Args{"scope": ns, "name": f.Key, "version": v, "data": body, "changed": seq, "updated": now}
+			if _, err = s.db.Exec(ctx, `INSERT INTO `+s.facts+` (scope, name, version, data, changed, updated) VALUES (@scope, @name, @version, @data, @changed, @updated)
+ON CONFLICT (scope, name) DO UPDATE SET version = excluded.version, data = excluded.data, changed = excluded.changed, updated = excluded.updated, vector = NULL, model = ''`, args); err != nil {
 				return err
 			}
-			changed = true
+			if _, err = s.db.Exec(ctx, `INSERT INTO `+s.revisions+` (scope, name, version, data, updated) VALUES (@scope, @name, @version, @data, @updated)`,
+				cask.Args{"scope": ns, "name": f.Key, "version": v, "data": body, "updated": now}); err != nil {
+				return err
+			}
 		}
-		_, err = s.db.Exec(ctx, `INSERT INTO events VALUES(@scope,@source,@name,@digest,@version,@candidate) ON CONFLICT(scope,source) DO UPDATE SET version=excluded.version,candidate=excluded.candidate`,
-			cask.Args{"scope": ns, "source": f.Source, "name": f.Key, "digest": digest[:], "version": v, "candidate": candidate})
+		_, err = s.db.Exec(ctx, `INSERT INTO `+s.events+` (scope, source, name, digest, version, candidate, created) VALUES (@scope, @source, @name, @digest, @version, @candidate, @created)
+ON CONFLICT (scope, source) DO UPDATE SET version = excluded.version, candidate = excluded.candidate`,
+			cask.Args{"scope": ns, "source": f.Source, "name": f.Key, "digest": digest[:], "version": v, "candidate": candidate, "created": now})
 		return err
 	})
 	if err != nil {
@@ -221,26 +288,24 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64) (in
 	if pending {
 		return v, ErrPending
 	}
-	if changed {
-		part.mark(ns, f.Key)
-	}
 	return v, nil
 }
 
-// Forget removes content and pending alternatives in one transaction. The key stays reserved.
+// Forget removes a fact, its history, its vector and its candidates in one
+// transaction. The key stays reserved.
 func (s *Store) Forget(ctx context.Context, sc Scope, key string, expected int64) error {
 	ns, err := sc.Namespace()
 	if err != nil || !valid(key) || expected <= 0 {
 		return ErrInvalid
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	part := s.partition(ns)
-	part.Lock()
-	defer part.Unlock()
 	err = s.db.Tx(ctx, func(ctx context.Context) error {
-		r, err := s.db.Exec(ctx, "UPDATE facts SET data=NULL,version=version+1 WHERE scope=@scope AND name=@name AND version=@version AND data IS NOT NULL",
-			cask.Args{"scope": ns, "name": key, "version": expected})
+		seq, err := s.lock(ctx, ns)
+		if err != nil {
+			return err
+		}
+		r, err := s.db.Exec(ctx, `UPDATE `+s.facts+` SET data = NULL, vector = NULL, model = '', version = version + 1, changed = @changed, updated = @updated
+WHERE scope = @scope AND name = @name AND version = @version AND data IS NOT NULL`,
+			cask.Args{"scope": ns, "name": key, "version": expected, "changed": seq, "updated": s.opts.Now().UnixMicro()})
 		if err != nil {
 			return err
 		}
@@ -251,18 +316,19 @@ func (s *Store) Forget(ctx context.Context, sc Scope, key string, expected int64
 		if n != 1 {
 			return ErrConflict
 		}
-		_, err = s.db.Exec(ctx, "UPDATE events SET candidate=NULL WHERE scope=@scope AND name=@name", cask.Args{"scope": ns, "name": key})
+		args := cask.Args{"scope": ns, "name": key}
+		if _, err = s.db.Exec(ctx, `UPDATE `+s.events+` SET candidate = NULL WHERE scope = @scope AND name = @name`, args); err != nil {
+			return err
+		}
+		_, err = s.db.Exec(ctx, `DELETE FROM `+s.revisions+` WHERE scope = @scope AND name = @name`, args)
 		return err
 	})
 	if err == nil {
-		part.mark(ns, key)
-		// Logical deletion is durable. Retry any failed index cleanup on read.
-		if _, e := s.index.Delete(context.WithoutCancel(ctx), ns, hash(key)); e == nil {
-			delete(part.dirty[ns], key)
-			if len(part.dirty[ns]) == 0 {
-				delete(part.dirty, ns)
-			}
-		}
+		// Drop the text from this process's memory too. Others drop it when
+		// they next search the scope, before they answer.
+		s.mu.Lock()
+		delete(s.views, ns)
+		s.mu.Unlock()
 	}
 	return err
 }

@@ -2,18 +2,60 @@
 
 # Amber
 
-A single-process library for explicit facts. Run `go test -v -run Example` to
-see the database correction followed by two zero counts after revocation
-and deletion. `make check` runs the stale cache, concurrency, restart and replay
-cases. Tests use temporary SQLite files and no API keys.
+Amber keeps what an agent should remember: explicit facts, each with its
+source, its readers and its earlier versions. Facts live in a SQLite file for
+one machine, or in PostgreSQL for a service with many processes.
+[keel](https://github.com/luminyra/keel)'s `memory` package builds an agent's
+long-term memory on it.
+
+`make check` runs the tests on temporary SQLite files, `make integration` those
+on a disposable PostgreSQL. Neither needs an API key.
 
 <p align="center"><img src="https://images.luminyra.dev/luminyra/github/amber/cover.webp" alt="A red fern frond lies inside a polished piece of amber." width="640"></p>
 
-Amber needs a SQLite driver registered as `sqlite`. Import one in your program, such as `import _ "modernc.org/sqlite"`; amber itself depends on no third-party module. Open one Store per dedicated file in a private directory. Cask applies embedded
-migrations on Open. Use :memory: for a temporary store. Stop writers and close
-the Store before backing up or restoring the database. Roll back binaries with
-a compatible schema. Before serving a restored backup, reapply newer access
+## Storage
+
+| | SQLite | PostgreSQL |
+|---|---|---|
+| For | one machine | a service, several machines |
+| Open | `amber.Open(ctx, path)` | `amber.New(db, amber.Options{})`, then `CreateTables` |
+| Driver | one registered as `sqlite`, such as `modernc.org/sqlite` | yours, through a [cask](https://github.com/luminyra/cask) DB |
+
+Amber itself imports no driver. Several processes may use one database: a
+search first reads what changed in its scope since the last one, then runs in
+memory. A scope is thus held in memory while it is used, up to 256 of them,
+which suits thousands of facts each, not millions. Search large collections of
+documents with [lore](https://github.com/luminyra/lore).
+
+`Open` applies the migrations and turns on SQLite's WAL mode. Keep the file in
+a private directory. Stop writers and close the Store before backing up or
+restoring the database. Before serving a restored backup, reapply newer access
 changes and deletions from the host event log. Never expose a stale restore.
+
+## Search
+
+`Search` takes a whole question in any language. A fact need not hold every
+word of it: rare words count more than common ones, and facts far behind the
+best are left out. With `Options.Embedder` it also finds facts of similar
+meaning, and falls back to words when the embedder fails.
+
+```go
+hits, err := store.Search(ctx, amber.Query{
+	Scopes:    []amber.Scope{project, me},
+	Principal: "alice",
+	Text:      "which database should the new service use?",
+	Budget:    2000, // code points
+})
+```
+
+## Review
+
+`Propose` records a fact that no search finds until `Accept`. `Candidates` lists
+what waits, together with second sources that `Remember` set aside. After
+`Reject`, more proposals for the key are refused until the fact changes.
+`History` returns the earlier versions of a fact.
+
+## Identity and changes
 
 The trusted host authenticates writers, supplies the app, personal/agent/project
 scope, principal and explicit reader list. A membership change must be applied
@@ -27,28 +69,18 @@ The example corrects a shared fact, removes one reader and then deletes the fact
 
 <p align="center"><a href="https://images.luminyra.dev/luminyra/github/amber/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/amber/demo.webp" alt="The database changes from MySQL to PostgreSQL. Bob sees PostgreSQL, then gets zero matches after losing access. After deletion and a rebuild, Alice also gets zero." width="760"></a></p>
 
-SQLite holds facts, event digests and pending alternatives. The private Lore
-index is built at Open and explicit Rebuild. Writes invalidate that scope's
-cached queries. Recall updates only the changed keys of the queried scope
-and rechecks candidates in batches of 32 against SQLite. Independent scopes
-share 64 lock partitions. SQLite still has a single connection. Forget removes
-payloads in a transaction and evicts the indexed document after commit.
-No secure disk erasure guarantee. Budgets count Unicode code points.
-Treat returned text as data. Turning conversation text into facts, such as with
-a model, belongs to the host.
+Forget removes a fact with its history, vector and candidates in one
+transaction. There is no guarantee of secure disk erasure. Budgets count
+Unicode code points. Treat returned text as data. Turning conversation text
+into facts, such as with a model, belongs to the host.
 
 ## Existing databases
 
-Remember and Correct validate the exact Lore document before committing
-events, including pending candidates. Open skips invalid legacy facts.
-Run `bad, err := store.Inspect(ctx)` to check facts and pending candidates.
-The report contains namespace, key, version and pending status only.
-For a known scope, use `scope.Namespace()` to match its opaque namespace.
-Back up first. Correct a bad current fact using its version and a new source,
-or Forget it if deletion is intended. Inspection is read-only. Invalid
-candidates cannot become visible and are removed on Forget. Rebuild and
-inspect again before reopening writes. The SQLite schema is unchanged.
+`Open` upgrades a database of amber v0.3.0 in place; back it up first, since
+v0.3.0 can no longer write to it. Facts from before have no history and no time.
 
-Run `go test -bench BenchmarkUpdateRecall -benchmem` for an interleaved
-write/read benchmark with 500 other scopes. TestIndependentScopes and
-TestConcurrentRebuildForget cover contention and deletion.
+Run `bad, err := store.Inspect(ctx)` to check facts and candidates. Searches
+leave out malformed ones. The report contains namespace, key, version and
+pending status only. For a known scope, use `scope.Namespace()` to match its
+opaque namespace. Correct a bad current fact using its version and a new
+source, or Forget it if deletion is intended.

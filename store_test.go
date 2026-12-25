@@ -37,7 +37,6 @@ func TestDatabaseErrors(t *testing.T) {
 		"Correct":  func(ctx context.Context) error { _, err := s.Correct(ctx, sc, f, 1); return err },
 		"Forget":   func(ctx context.Context) error { return s.Forget(ctx, sc, "key0", 1) },
 		"Inspect":  func(ctx context.Context) error { _, err := s.Inspect(ctx); return err },
-		"Rebuild":  s.Rebuild,
 		"Recall":   func(ctx context.Context) error { _, err := s.Recall(ctx, sc, "bob", "hello", 10); return err },
 	}
 	ended, cancel := context.WithCancel(t.Context())
@@ -76,17 +75,21 @@ func BenchmarkRecall(b *testing.B) {
 	}
 }
 
-func BenchmarkRebuild(b *testing.B) {
+// BenchmarkLoad reads a scope of 1000 facts anew.
+func BenchmarkLoad(b *testing.B) {
 	s, err := Open(b.Context(), ":memory:")
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer s.Close()
-	fill(b, s, 1000)
+	sc := fill(b, s, 1000)
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := s.Rebuild(b.Context()); err != nil {
 			b.Fatal(err)
+		}
+		if l, err := s.List(b.Context(), sc, "bob"); err != nil || len(l) != 1000 {
+			b.Fatal(len(l), err)
 		}
 	}
 }

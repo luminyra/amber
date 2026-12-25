@@ -110,12 +110,6 @@ func TestFacts(t *testing.T) {
 	if v, err := s.Correct(ctx, sc, f, 1); err != nil || v != 2 {
 		t.Fatal(v, err)
 	}
-	ns, _ := sc.Namespace()
-	part := s.partition(ns)
-	// Force an index lag and a stale candidate cache.
-	delete(part.dirty, ns)
-	recall(sc, "bob", "MySQL", 50, 0)
-	clear(part.cache)
 	recall(sc, "bob", "MySQL", 50, 0)
 	if err := s.Rebuild(ctx); err != nil {
 		t.Fatal(err)
@@ -133,7 +127,6 @@ func TestFacts(t *testing.T) {
 	if !((a == nil && errors.Is(b, ErrConflict)) || (b == nil && errors.Is(a, ErrConflict))) {
 		t.Fatal(a, b)
 	}
-	delete(part.dirty, ns)
 	recall(sc, "bob", "PostgreSQL", 100, 0)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -141,19 +134,15 @@ func TestFacts(t *testing.T) {
 	s = open()
 	recall(sc, "bob", "PostgreSQL", 50, 0)
 	recall(sc, "alice", "PostgreSQL", 50, 1)
-	part = s.partition(ns)
-	staleIndex, staleCache := s.index, part.cache
-	if err := s.Rebuild(ctx); err != nil {
-		t.Fatal(err)
-	}
+	ns, _ := sc.Namespace()
+	stale := s.views[ns]
 	if err := s.Forget(ctx, sc, "db", 3); err != nil {
 		t.Fatal(err)
 	}
-	if len(part.cache) != 0 {
+	if s.views[ns] != nil {
 		t.Fatal("retained deleted content")
 	}
-	s.index, part.cache = staleIndex, staleCache
-	delete(part.dirty, ns)
+	s.views[ns] = stale // As in another process, which did not hear of it.
 	recall(sc, "alice", "PostgreSQL", 50, 0)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
