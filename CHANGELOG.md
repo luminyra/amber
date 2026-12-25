@@ -14,12 +14,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Store.Propose`, `Candidates`, `Accept` and `Reject` hold facts for review.
 - `Store.History` returns the earlier versions of a fact, `Store.Get` one fact and `Store.List` those of a scope.
 - `Fact.Kind` labels a fact.
+- `Store.Purge` deletes expired facts, and `Store.DeleteScope` everything in a scope.
+- `Options.Cache` bounds the memory that searches use, 256 MiB by default, and `Options.History` the earlier versions of each fact, 20 by default.
 
 ### Changed
 
 - `Recall` no longer needs every word of the query in a fact. It ranks facts by the words they share with it, rare ones first, and leaves out those far behind the best. "新服务应该用什么数据库？" now finds "项目的数据库用 PostgreSQL".
 - The key of a fact is searched like its text.
-- `Open` sets SQLite's WAL mode, which keeps `-wal` and `-shm` files next to the database, and adds a migration. amber v0.3.0 still reads a migrated database, but writes to it fail.
+- `Open` sets SQLite's WAL mode, which keeps `-wal` and `-shm` files next to the database, and adds a migration. amber v0.3.0 fails to open a migrated database.
 - `Forget` also removes the fact's history.
 - `Rebuild` only drops what the store holds in memory, and is needed only after the database was replaced while open.
 

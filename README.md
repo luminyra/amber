@@ -23,9 +23,14 @@ on a disposable PostgreSQL. Neither needs an API key.
 
 Amber itself imports no driver. Several processes may use one database: a
 search first reads what changed in its scope since the last one, then runs in
-memory. A scope is thus held in memory while it is used, up to 256 of them,
-which suits thousands of facts each, not millions. Search large collections of
+memory. `Options.Cache` bounds that memory, 256 MiB by default; the scopes that
+were not searched for longest go first. A search reads its whole scope, which
+suits thousands of facts in each, not millions. Search large collections of
 documents with [lore](https://github.com/luminyra/lore).
+
+A vector takes one byte for each dimension. `Options.History` bounds the earlier
+versions of each fact, 20 by default. Run `Purge` from time to time to delete
+expired facts, and `DeleteScope` when a user leaves.
 
 `Open` applies the migrations and turns on SQLite's WAL mode. Keep the file in
 a private directory. Stop writers and close the Store before backing up or
@@ -77,7 +82,7 @@ into facts, such as with a model, belongs to the host.
 ## Existing databases
 
 `Open` upgrades a database of amber v0.3.0 in place; back it up first, since
-v0.3.0 can no longer write to it. Facts from before have no history and no time.
+v0.3.0 can no longer open it. Facts from before have no history and no time.
 
 Run `bad, err := store.Inspect(ctx)` to check facts and candidates. Searches
 leave out malformed ones. The report contains namespace, key, version and

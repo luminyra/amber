@@ -2,9 +2,13 @@ package amber
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -294,75 +298,272 @@ func TestEmbedder(t *testing.T) {
 	}
 }
 
-// TestUpgrade opens a database of amber v0.3.0.
+// TestUpgrade opens databases of amber v0.3.0 and of the version after it.
 func TestUpgrade(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "old.db")
-	pool, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := cask.New(pool, cask.Config{Dialect: cask.SQLite})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	first, err := migrations.ReadFile("migrations/0001_init.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "0001_init.sql"), first, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(ctx, os.DirFS(dir)); err != nil {
-		t.Fatal(err)
-	}
 	ns, _ := team.Namespace()
-	if _, err := pool.Exec(`INSERT INTO facts VALUES (?, 'db', 3, ?), (?, 'gone', 2, NULL)`, ns,
-		`{"Key":"db","Source":"s","Text":"PostgreSQL","Visible":["u"],"Expires":"0001-01-01T00:00:00Z"}`, ns); err != nil {
-		t.Fatal(err)
+	fact := func(source, text, expires string) string {
+		return `{"Key":"db","Source":"` + source + `","Text":"` + text + `","Visible":["u"],"Expires":"` + expires + `"}`
 	}
-	pool.Close()
+	const never = "0001-01-01T00:00:00Z"
+	f := Fact{Key: "db", Source: "s", Text: "PostgreSQL", Visible: []string{"u"}}
+	body, _ := json.Marshal(f)
+	digest := sha256.Sum256(body)
+	old := func(files []string, seed func(*sql.DB)) *Store {
+		t.Helper()
+		path, dir := filepath.Join(t.TempDir(), "old.db"), t.TempDir()
+		pool, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := cask.New(pool, cask.Config{Dialect: cask.SQLite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range files {
+			data, err := migrations.ReadFile("migrations/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Migrate(ctx, os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		seed(pool)
+		pool.Close()
+		return open(t, path, Options{})
+	}
+	exec := func(pool *sql.DB, query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	s := open(t, path, Options{})
+	s := old([]string{"0001_init.sql"}, func(pool *sql.DB) {
+		exec(pool, `INSERT INTO facts VALUES (?, 'db', 3, ?), (?, 'gone', 2, NULL), (?, 'broken', 1, 'no json')`, ns, body, ns, ns)
+		exec(pool, `INSERT INTO events VALUES (?, 's', 'db', ?, 3, NULL), (?, 'c', 'db', x'00', 3, ?)`, ns, digest[:], ns, fact("c", "DuckDB", never))
+	})
 	if r, err := s.Recall(ctx, team, "u", "PostgreSQL", 100); err != nil || len(r) != 1 || r[0].Version != 3 {
 		t.Fatal(r, err)
 	}
-	// What Forget of v0.3.0 does: it knows nothing of the history.
-	if _, err := s.db.Pool().Exec("UPDATE facts SET data=NULL,version=version+1 WHERE scope=? AND name='db'", ns); err == nil || !strings.Contains(err.Error(), "needs amber v0.4.0") {
+	// The source is known, though it is kept in another form now.
+	if v, err := s.Remember(ctx, team, f); err != nil || v != 3 {
+		t.Fatal(v, err)
+	}
+	if c, err := s.Candidates(ctx, team); err != nil || len(c) != 1 || c[0].Text != "DuckDB" || c[0].Key != "db" {
+		t.Fatal(c, err)
+	}
+	if err := s.Reject(ctx, team, "c"); err != nil {
 		t.Fatal(err)
 	}
-	f := Fact{Key: "db", Source: "s2", Text: "MySQL", Visible: []string{"u"}}
+	f.Source, f.Text = "s2", "MySQL"
 	if v, err := s.Correct(ctx, team, f, 3); err != nil || v != 4 {
 		t.Fatal(v, err)
 	}
-	if r, err := s.Recall(ctx, team, "u", "MySQL", 100); err != nil || len(r) != 1 {
-		t.Fatal(r, err)
-	}
-	if h, err := s.History(ctx, team, "db"); err != nil || len(h) != 2 {
+	if h, err := s.History(ctx, team, "db"); err != nil || len(h) != 2 || h[1].Text != "PostgreSQL" {
 		t.Fatal(h, err)
 	}
 	f.Key, f.Source = "gone", "s3"
 	if _, err := s.Remember(ctx, team, f); !errors.Is(err, ErrForgotten) {
 		t.Fatal(err)
 	}
+	if bad, err := s.Inspect(ctx); err != nil || len(bad) != 1 || bad[0].Key != "broken" || bad[0].Namespace != ns {
+		t.Fatal(bad, err)
+	}
+
+	s = old([]string{"0001_init.sql", "0002_shared.sql"}, func(pool *sql.DB) {
+		exec(pool, `INSERT INTO scopes VALUES (?, 7)`, ns)
+		exec(pool, `INSERT INTO facts VALUES (?, 'db', 2, ?, 7, 5, NULL, '')`, ns, fact("b", "MySQL", "2020-01-01T08:00:00.5+08:00"))
+		exec(pool, `INSERT INTO revisions VALUES (?, 'db', 1, ?, 4), (?, 'db', 2, ?, 5)`, ns, fact("a", "PostgreSQL", never), ns, fact("b", "MySQL", never))
+	})
+	if h, err := s.History(ctx, team, "db"); err != nil || len(h) != 2 || h[0].Version != 2 || h[1].Text != "PostgreSQL" {
+		t.Fatal(h, err)
+	}
+	if n, err := s.Purge(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
 }
 
-func TestManyScopes(t *testing.T) {
-	s := open(t, ":memory:", Options{Now: func() time.Time { return time.Unix(1e9, 0) }})
-	for i := range maxViews + 5 {
-		if _, err := s.List(t.Context(), Scope{"app", Project, fmt.Sprint(i)}, "u"); err != nil {
-			t.Fatal(err)
+func TestCache(t *testing.T) {
+	s := open(t, ":memory:", Options{Cache: 20_000})
+	scope := func(i int) Scope { return Scope{"app", Project, fmt.Sprint(i)} }
+	check := func() {
+		t.Helper()
+		var sum int64
+		for _, v := range s.views {
+			var bytes int64
+			for _, it := range v.items {
+				bytes += it.bytes()
+			}
+			if bytes != v.bytes || v.size != bytes+500 {
+				t.Fatal("miscounted", bytes, v.bytes, v.size)
+			}
+			sum += v.size
+		}
+		if sum != s.held || len(s.views) != s.order.Len() || s.held > s.opts.Cache && len(s.views) > 1 {
+			t.Fatal(sum, s.held, len(s.views), s.order.Len())
 		}
 	}
-	if len(s.views) != maxViews {
-		t.Fatal(len(s.views))
+	ns := func(i int) string { n, _ := scope(i).Namespace(); return n }
+	for i := range 40 {
+		put(t, s, scope(i), "k", "", strings.Repeat("word ", 100))
+		for _, j := range []int{i, 0} { // 0 stays in use
+			if l, err := s.List(t.Context(), scope(j), "u"); err != nil || len(l) != 1 {
+				t.Fatal(l, err)
+			}
+		}
+		check()
 	}
+	if s.views[ns(0)] == nil || s.views[ns(39)] == nil || s.views[ns(1)] != nil {
+		t.Fatal("dropped the wrong ones")
+	}
+	// A changed and a forgotten fact are counted anew.
+	if _, err := s.Correct(t.Context(), scope(0), Fact{Key: "k", Source: "2", Text: "short", Visible: []string{"u"}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, scope(0), "large", "", strings.Repeat("word ", 9000))
+	if l, err := s.List(t.Context(), scope(0), "u"); err != nil || len(l) != 2 || len(s.views) != 1 {
+		t.Fatal("a scope larger than the cache", len(l), err, len(s.views))
+	}
+	check()
+	if err := s.Forget(t.Context(), scope(0), "large", 1); err != nil {
+		t.Fatal(err)
+	}
+	check()
 	if _, err := New(nil, Options{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 	if _, err := New(s.db, Options{Prefix: "a b"}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
+	}
+}
+
+func TestHistoryLimit(t *testing.T) {
+	for limit, want := range map[int]int{2: 3, -1: 1, 0: 6} {
+		s := open(t, ":memory:", Options{History: limit})
+		v := put(t, s, team, "k", "", "text 0")
+		for i := range 5 {
+			var err error
+			if v, err = s.Correct(t.Context(), team, Fact{Key: "k", Source: fmt.Sprint(i), Text: fmt.Sprint("text ", i+1), Visible: []string{"u"}}, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, err := s.History(t.Context(), team, "k")
+		if err != nil || len(h) != want || h[0].Text != "text 5" || h[len(h)-1].Version != int64(7-want) {
+			t.Error(limit, h, err)
+		}
+	}
+}
+
+func TestPurgeAndDelete(t *testing.T) {
+	ctx, now := t.Context(), time.Unix(1e9, 0)
+	path := filepath.Join(t.TempDir(), "facts.db")
+	o := Options{Now: func() time.Time { return now }}
+	a, b := open(t, path, o), open(t, path, o)
+	rows := func(want int) {
+		t.Helper()
+		n, err := a.db.Get[int](ctx, `SELECT (SELECT count(*) FROM amber_facts) + (SELECT count(*) FROM amber_events) + (SELECT count(*) FROM amber_revisions)`)
+		if err != nil || n != want {
+			t.Fatal(n, err, want)
+		}
+	}
+	list := func(s *Store, want int) {
+		t.Helper()
+		if l, err := s.List(ctx, team, "u"); err != nil || len(l) != want {
+			t.Fatal(l, err, want)
+		}
+	}
+	put(t, a, team, "stays", "", "for good")
+	f := Fact{Key: "goes", Source: "1", Text: "for an hour", Visible: []string{"u"}, Expires: now.Add(time.Hour)}
+	if _, err := a.Remember(ctx, team, f); err != nil {
+		t.Fatal(err)
+	}
+	f.Source = "2"
+	if _, err := a.Correct(ctx, team, f, 1); err != nil {
+		t.Fatal(err)
+	}
+	list(b, 2)
+	if n, err := a.Purge(ctx); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	rows(2 + 3 + 1)
+	now = now.Add(time.Hour)
+	list(b, 1)
+	if n, err := a.Purge(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	rows(1 + 1)
+	f.Expires = time.Time{} // The key is free again.
+	if v, err := a.Remember(ctx, team, f); err != nil || v != 1 {
+		t.Fatal(v, err)
+	}
+	list(b, 2)
+
+	other := Scope{"app", Project, "other"}
+	put(t, a, other, "k", "", "not theirs")
+	list(a, 2)
+	if err := a.DeleteScope(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	rows(2)
+	list(a, 0)
+	list(b, 0)
+	if v := put(t, a, team, "stays", "", "again"); v != 1 {
+		t.Fatal(v)
+	}
+	list(b, 1)
+	if l, err := b.List(ctx, other, "u"); err != nil || len(l) != 1 {
+		t.Fatal(l, err)
+	}
+	if err := a.DeleteScope(ctx, Scope{}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+}
+
+// TestQuantize checks that a byte for each dimension ranks as floats do.
+func TestQuantize(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	cosine := func(a, b []float32) float64 {
+		var ab, aa, bb float64
+		for i := range a {
+			x, y := float64(a[i]), float64(b[i])
+			ab, aa, bb = ab+x*y, aa+x*x, bb+y*y
+		}
+		return ab / math.Sqrt(aa*bb)
+	}
+	worst := 0.0
+	for range 500 {
+		a, b := make([]float32, 1536), make([]float32, 1536)
+		near := r.Float64()
+		for i := range a {
+			a[i] = float32(r.NormFloat64())
+			b[i] = float32(near*float64(a[i]) + (1-near)*r.NormFloat64())
+		}
+		qa, _ := quantize(a)
+		qb, _ := quantize(b)
+		worst = max(worst, math.Abs(cosine(a, b)-similarity(qa, qb)))
+	}
+	t.Logf("largest error of the cosine: %.5f", worst)
+	if worst > 0.002 {
+		t.Fatal(worst)
+	}
+	tag := []byte("12345678")
+	v, _ := quantize([]float32{1, -2, 0.5})
+	if got := decodeVector(tag, encodeVector(tag, v)); !slices.Equal(got, []int8{64, -127, 32}) {
+		t.Fatal(got)
+	}
+	if decodeVector([]byte("other678"), encodeVector(tag, v)) != nil || decodeVector(tag, nil) != nil {
+		t.Fatal("took a vector of another model")
+	}
+	inf := float32(math.Inf(1))
+	for _, bad := range [][]float32{nil, {0, 0}, {1, inf}, {inf - inf, 1}, {1, inf - inf, 2}} {
+		if _, ok := quantize(bad); ok {
+			t.Error("accepted", bad)
+		}
 	}
 }
 

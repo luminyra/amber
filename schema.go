@@ -60,7 +60,7 @@ func openPool(ctx context.Context, pool *sql.DB, o Options) (*Store, error) {
 	if err := db.Migrate(ctx, files); err != nil {
 		return nil, err
 	}
-	s := newStore(db, "", o)
+	s := newStore(db, "amber_", o)
 	s.owned = true
 	return s, nil
 }
@@ -85,46 +85,49 @@ func New(db *cask.DB, o Options) (*Store, error) {
 // Schema returns the statements that create the tables of a store from
 // [New] if they do not exist, one per element.
 func (s *Store) Schema() []string {
-	blob := "BLOB"
+	blob, id := "BLOB", "INTEGER PRIMARY KEY"
 	if s.db.Dialect().Is(cask.Postgres) {
-		blob = "BYTEA"
+		blob, id = "BYTEA", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
 	}
-	_, base, _ := cask.SplitName(s.facts, 63)
+	_, facts, _ := cask.SplitName(s.facts, 63)
 	_, events, _ := cask.SplitName(s.events, 63)
 	return []string{
 		`CREATE TABLE IF NOT EXISTS ` + s.scopes + ` (
-	scope TEXT PRIMARY KEY,
-	seq BIGINT NOT NULL
+	id ` + id + `,
+	name TEXT NOT NULL UNIQUE,
+	seq BIGINT NOT NULL,
+	cleared BIGINT NOT NULL DEFAULT 0
 )`,
 		`CREATE TABLE IF NOT EXISTS ` + s.facts + ` (
-	scope TEXT NOT NULL,
-	name TEXT NOT NULL,
+	scope BIGINT NOT NULL,
 	version BIGINT NOT NULL,
-	data ` + blob + `,
 	changed BIGINT NOT NULL,
 	updated BIGINT NOT NULL,
+	expires BIGINT NOT NULL DEFAULT 0,
+	name TEXT NOT NULL,
+	data ` + blob + `,
 	vector ` + blob + `,
-	model TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (scope, name)
 )`,
-		`CREATE INDEX IF NOT EXISTS ` + base + `_changed ON ` + s.facts + ` (scope, changed)`,
+		`CREATE INDEX IF NOT EXISTS ` + facts + `_changed ON ` + s.facts + ` (scope, changed)`,
+		`CREATE INDEX IF NOT EXISTS ` + facts + `_expires ON ` + s.facts + ` (expires) WHERE expires > 0`,
 		`CREATE TABLE IF NOT EXISTS ` + s.events + ` (
-	scope TEXT NOT NULL,
-	source TEXT NOT NULL,
-	name TEXT NOT NULL,
-	digest ` + blob + ` NOT NULL,
+	scope BIGINT NOT NULL,
 	version BIGINT NOT NULL,
-	candidate ` + blob + `,
 	created BIGINT NOT NULL,
+	source ` + blob + ` NOT NULL,
+	digest ` + blob + ` NOT NULL,
+	name TEXT NOT NULL,
+	candidate ` + blob + `,
 	PRIMARY KEY (scope, source)
 )`,
-		`CREATE INDEX IF NOT EXISTS ` + events + `_name ON ` + s.events + ` (scope, name)`,
+		`CREATE INDEX IF NOT EXISTS ` + events + `_open ON ` + s.events + ` (scope, name) WHERE candidate IS NOT NULL OR version < 0`,
 		`CREATE TABLE IF NOT EXISTS ` + s.revisions + ` (
-	scope TEXT NOT NULL,
-	name TEXT NOT NULL,
+	scope BIGINT NOT NULL,
 	version BIGINT NOT NULL,
-	data ` + blob + ` NOT NULL,
 	updated BIGINT NOT NULL,
+	name TEXT NOT NULL,
+	data ` + blob + ` NOT NULL,
 	PRIMARY KEY (scope, name, version)
 )`,
 	}

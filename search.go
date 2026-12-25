@@ -2,8 +2,9 @@ package amber
 
 import (
 	"cmp"
+	"container/list"
 	"context"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -17,21 +18,61 @@ import (
 	"github.com/luminyra/lore"
 )
 
-// maxViews bounds how many scopes a store keeps in memory.
-const maxViews = 256
-
 // view is the copy of one scope that searches run on.
 type view struct {
 	mu    sync.Mutex
 	seq   int64 // the last change it holds
 	items map[string]*item
+	bytes int64 // roughly what the items take
+
+	// The Store's mu guards these.
+	ns   string
+	size int64 // bytes when last counted
+	elem *list.Element
 }
 
 // item is one version of a fact. It does not change once it is in a view.
 type item struct {
 	Entry
-	terms  map[string]bool
-	vector []float32
+	terms  []uint32 // digests of the terms, in order
+	vector []int8
+}
+
+// bytes estimates what an item takes in memory.
+func (it *item) bytes() int64 {
+	n := 400 + 2*len(it.Key) + len(it.Source) + len(it.Text) + 4*len(it.terms) + len(it.vector)
+	for _, v := range it.Visible {
+		n += 16 + len(v)
+	}
+	return int64(n)
+}
+
+func (v *view) put(it *item) {
+	v.remove(it.Key)
+	v.items[it.Key] = it
+	v.bytes += it.bytes()
+}
+
+func (v *view) remove(name string) {
+	if old := v.items[name]; old != nil {
+		v.bytes -= old.bytes()
+		delete(v.items, name)
+	}
+}
+
+// termID returns the digest that stands for a term. Two terms of four
+// billion share one, which a ranking can bear.
+func termID(term string) uint32 {
+	h := uint32(2166136261) // FNV-1a
+	for i := range len(term) {
+		h = (h ^ uint32(term[i])) * 16777619
+	}
+	return h
+}
+
+func (it *item) has(term uint32) bool {
+	_, ok := slices.BinarySearch(it.terms, term)
+	return ok
 }
 
 func (s *Store) view(ns string) *view {
@@ -39,16 +80,46 @@ func (s *Store) view(ns string) *view {
 	defer s.mu.Unlock()
 	v := s.views[ns]
 	if v == nil {
-		if len(s.views) >= maxViews {
-			for k := range s.views { // any of them; it is read again when needed
-				delete(s.views, k)
-				break
-			}
-		}
-		v = &view{items: map[string]*item{}}
+		v = &view{ns: ns, items: map[string]*item{}}
+		v.elem = s.order.PushFront(v)
 		s.views[ns] = v
 	}
+	s.order.MoveToFront(v.elem)
 	return v
+}
+
+// count notes the size of a view, and lets go of others that are too much.
+func (s *Store) count(v *view) {
+	size := v.bytes + 500
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.views[v.ns] != v {
+		return
+	}
+	s.held += size - v.size
+	v.size = size
+	for s.held > s.opts.Cache {
+		last := s.order.Back().Value.(*view)
+		if last == v {
+			break // One scope may be larger than the cache.
+		}
+		s.dropLocked(last)
+	}
+}
+
+func (s *Store) dropLocked(v *view) {
+	delete(s.views, v.ns)
+	s.order.Remove(v.elem)
+	s.held -= v.size
+}
+
+// dropView lets go of what the store holds of a scope.
+func (s *Store) dropView(ns string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v := s.views[ns]; v != nil {
+		s.dropLocked(v)
+	}
 }
 
 // Rebuild drops what the store holds in memory, so that the next searches
@@ -58,46 +129,51 @@ func (s *Store) Rebuild(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	clear(s.views)
+	s.order.Init()
+	s.held = 0
 	return nil
 }
 
 // refresh reads what changed in the scope since the view last did.
 func (s *Store) refresh(ctx context.Context, v *view, sc Scope, ns string) error {
 	type row struct {
-		Name    string
-		Changed int64
+		Seq, Cleared int64
+		Name         string
 		factRow
 		Vector []byte
-		Model  string
 	}
-	columns := "name, changed, version, data, updated, model, "
+	vector := "NULL" // They are large.
 	if s.opts.Embedder != nil {
-		columns += "vector"
-	} else {
-		columns += "NULL AS vector" // They are large.
+		vector = "f.vector"
 	}
-	rows, err := s.db.List[row](ctx, `SELECT `+columns+` FROM `+s.facts+` WHERE scope = @scope AND changed > @seq`, cask.Args{"scope": ns, "seq": v.seq})
-	if err != nil {
+	// One row at least, if the scope exists.
+	rows, err := s.db.List[row](ctx, `SELECT s.seq, s.cleared, COALESCE(f.name, '') AS name, COALESCE(f.version, 0) AS version, f.data, COALESCE(f.updated, 0) AS updated, `+vector+` AS vector
+FROM `+s.scopes+` s LEFT JOIN `+s.facts+` f ON f.scope = s.id AND f.changed > @seq WHERE s.name = @scope`, cask.Args{"scope": ns, "seq": v.seq})
+	if err != nil || len(rows) == 0 {
 		return err
 	}
+	if rows[0].Cleared > v.seq {
+		clear(v.items)
+		v.bytes = 0
+	}
+	v.seq = rows[0].Seq
+	tag := s.tag()
 	for _, r := range rows {
-		v.seq = max(v.seq, r.Changed)
-		delete(v.items, r.Name)
+		v.remove(r.Name)
 		if r.Data == nil {
 			continue
 		}
-		e, ok := r.entry(sc)
-		if !ok || e.Key != r.Name || check(ns, e.Fact) != nil {
+		e, ok := r.entry(sc, r.Name)
+		if !ok || check(ns, e.Fact) != nil {
 			continue // Inspect reports it.
 		}
-		it := &item{Entry: e, terms: map[string]bool{}}
+		it := &item{Entry: e, vector: decodeVector(tag, r.Vector)}
 		for _, t := range lore.Terms(e.Key + "\n" + e.Text) {
-			it.terms[t] = true
+			it.terms = append(it.terms, termID(t))
 		}
-		if r.Model == s.opts.Model {
-			it.vector = decodeVector(r.Vector)
-		}
-		v.items[r.Name] = it
+		slices.Sort(it.terms)
+		it.terms = slices.Clip(it.terms)
+		v.put(it)
 	}
 	return nil
 }
@@ -114,6 +190,9 @@ func (s *Store) embed(ctx context.Context, v *view, ns string) error {
 			missing = append(missing, it)
 		}
 	}
+	// In order, so that two processes do not wait for each other.
+	slices.SortFunc(missing, func(a, b *item) int { return cmp.Compare(a.Key, b.Key) })
+	tag := s.tag()
 	for batch := range slices.Chunk(missing, embedBatch) {
 		texts := make([]string, len(batch))
 		for i, it := range batch {
@@ -123,40 +202,44 @@ func (s *Store) embed(ctx context.Context, v *view, ns string) error {
 		if err != nil {
 			return err
 		}
+		if err := s.db.Tx(ctx, func(ctx context.Context) error {
+			for i, it := range batch {
+				if _, err := s.db.Exec(ctx, `UPDATE `+s.facts+` SET vector = @vector WHERE scope = `+s.scopeID()+` AND name = @name AND version = @version AND data IS NOT NULL`,
+					cask.Args{"vector": encodeVector(tag, vectors[i]), "scope": ns, "name": it.Key, "version": it.Version}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 		for i, it := range batch {
 			with := *it
 			with.vector = vectors[i]
-			v.items[it.Key] = &with
-			if _, err := s.db.Exec(ctx, `UPDATE `+s.facts+` SET vector = @vector, model = @model WHERE scope = @scope AND name = @name AND version = @version AND data IS NOT NULL`,
-				cask.Args{"vector": encodeVector(vectors[i]), "model": s.opts.Model, "scope": ns, "name": it.Key, "version": it.Version}); err != nil {
-				return err
-			}
+			v.put(&with)
 		}
 	}
 	return nil
 }
 
-// vectors embeds texts and scales the vectors to length 1.
-func (s *Store) vectors(ctx context.Context, texts []string) ([][]float32, error) {
-	out, err := s.opts.Embedder.Embed(ctx, texts)
+// vectors embeds texts.
+func (s *Store) vectors(ctx context.Context, texts []string) ([][]int8, error) {
+	vecs, err := s.opts.Embedder.Embed(ctx, texts)
 	if err != nil {
 		return nil, fmt.Errorf("amber: embed: %w", err)
 	}
-	if len(out) != len(texts) {
-		return nil, fmt.Errorf("amber: embedder returned %d vectors for %d texts", len(out), len(texts))
+	if len(vecs) != len(texts) {
+		return nil, fmt.Errorf("amber: embedder returned %d vectors for %d texts", len(vecs), len(texts))
 	}
-	units := make([][]float32, len(out))
-	for i, vec := range out {
-		norm := math.Sqrt(dot(vec, vec))
-		if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
-			return nil, fmt.Errorf("amber: embedder returned a zero or non-finite vector")
+	out := make([][]int8, len(vecs))
+	for i, v := range vecs {
+		q, ok := quantize(v)
+		if !ok {
+			return nil, errors.New("amber: embedder returned a zero or non-finite vector")
 		}
-		units[i] = make([]float32, len(vec))
-		for j, x := range vec {
-			units[i][j] = float32(float64(x) / norm)
-		}
+		out[i] = q
 	}
-	return units, nil
+	return out, nil
 }
 
 func (e Entry) expired(now time.Time) bool { return !e.Expires.IsZero() && !now.Before(e.Expires) }
@@ -173,6 +256,7 @@ func (s *Store) visible(ctx context.Context, sc Scope, principal string, kinds, 
 	} // Else the caller's transaction may roll back what it sees: read it apart.
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	defer s.count(v) // Before the unlock: it reads the size.
 	if err := s.refresh(ctx, v, sc, ns); err != nil {
 		return nil, err
 	}
@@ -241,7 +325,7 @@ func (s *Store) Search(ctx context.Context, q Query) ([]Hit, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	var vector []float32
+	var vector []int8
 	if s.opts.Embedder != nil {
 		vecs, err := s.vectors(ctx, []string{q.Text})
 		if err != nil {
@@ -298,16 +382,18 @@ const cutoff = 0.35
 
 // rank scores items by the words they share with the query, each weighted by
 // how rare it is among items, and by similarity, and fuses the two rankings.
-func rank(items []*item, terms []string, vector []float32, least float64) []Hit {
-	weight := make(map[string]float64, len(terms))
-	for _, t := range terms {
+func rank(items []*item, words []string, vector []int8, least float64) []Hit {
+	terms := make([]uint32, len(words))
+	weight := make([]float64, len(words))
+	for i, w := range words {
+		terms[i] = termID(w)
 		n := 0.0
 		for _, it := range items {
-			if it.terms[t] {
+			if it.has(terms[i]) {
 				n++
 			}
 		}
-		weight[t] = math.Log(1 + (float64(len(items))-n+0.5)/(n+0.5))
+		weight[i] = math.Log(1 + (float64(len(items))-n+0.5)/(n+0.5))
 	}
 	type scored struct {
 		it    *item
@@ -318,31 +404,31 @@ func rank(items []*item, terms []string, vector []float32, least float64) []Hit 
 			return cmp.Or(cmp.Compare(b.score, a.score), newest(a.it.Entry, b.it.Entry))
 		})
 	}
-	var words, near []scored
+	var shared, near []scored
 	best := 0.0
 	for _, it := range items {
 		sum := 0.0
-		for _, t := range terms {
-			if it.terms[t] {
-				sum += weight[t]
+		for i, t := range terms {
+			if it.has(t) {
+				sum += weight[i]
 			}
 		}
 		if sum > 0 {
-			words = append(words, scored{it, sum})
+			shared = append(shared, scored{it, sum})
 			best = max(best, sum)
 		}
 		if vector != nil && len(it.vector) == len(vector) {
-			if sim := dot(vector, it.vector); sim >= least {
+			if sim := similarity(vector, it.vector); sim >= least {
 				near = append(near, scored{it, sim})
 			}
 		}
 	}
-	words = slices.DeleteFunc(words, func(x scored) bool { return x.score < cutoff*best })
-	order(words)
+	shared = slices.DeleteFunc(shared, func(x scored) bool { return x.score < cutoff*best })
+	order(shared)
 	order(near)
 	// Reciprocal rank fusion.
 	total := map[*item]float64{}
-	for _, list := range [][]scored{words, near} {
+	for _, list := range [][]scored{shared, near} {
 		for i, x := range list {
 			total[x.it] += 1 / float64(60+i+1)
 		}
@@ -421,31 +507,4 @@ func commonPair(p string) bool {
 		}
 	}
 	return true
-}
-
-func dot(a, b []float32) float64 {
-	var sum float64
-	for i := range a {
-		sum += float64(a[i]) * float64(b[i])
-	}
-	return sum
-}
-
-func encodeVector(v []float32) []byte {
-	b := make([]byte, 4*len(v))
-	for i, x := range v {
-		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(x))
-	}
-	return b
-}
-
-func decodeVector(b []byte) []float32 {
-	if len(b) == 0 {
-		return nil
-	}
-	v := make([]float32, len(b)/4)
-	for i := range v {
-		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
-	}
-	return v
 }

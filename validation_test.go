@@ -67,10 +67,10 @@ func TestLegacyInvalid(t *testing.T) {
 	bad := f
 	bad.Visible = []string{strings.Repeat("x", 257)}
 	body, _ := json.Marshal(bad)
-	if _, err = s.db.Pool().Exec("INSERT INTO facts(scope,name,version,data) VALUES(?,?,1,?)", ns, bad.Key, body); err != nil {
+	if _, err = s.db.Pool().Exec("INSERT INTO amber_scopes(name,seq) VALUES(?,1)", ns); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.Pool().Exec("INSERT INTO scopes VALUES(?,1)", ns); err != nil {
+	if _, err = s.db.Pool().Exec("INSERT INTO amber_facts(scope,name,version,data,changed,updated) SELECT id,?,1,?,1,0 FROM amber_scopes WHERE name=?", bad.Key, body, ns); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

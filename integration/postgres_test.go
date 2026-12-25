@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/luminyra/amber"
@@ -102,6 +103,22 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	find(t, a, "PostgreSQL", 0)
+	gone := fact("old", "5", "PostgreSQL 9")
+	gone.Expires = time.Now().Add(-time.Hour)
+	if _, err := a.Remember(ctx, team, gone); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.Purge(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if _, err := a.Remember(ctx, team, fact("new", "6", "PostgreSQL 18")); err != nil {
+		t.Fatal(err)
+	}
+	find(t, b, "PostgreSQL", 1)
+	if err := a.DeleteScope(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	find(t, b, "PostgreSQL", 0)
 	if bad, err := a.Inspect(ctx); err != nil || len(bad) != 0 {
 		t.Fatal(bad, err)
 	}

@@ -50,7 +50,7 @@ func TestDatabaseErrors(t *testing.T) {
 	if r, err := s.Recall(t.Context(), sc, "bob", "hello", 100); err != nil || len(r) != 1 {
 		t.Fatal(r, err)
 	}
-	if _, err := s.db.Pool().Exec("DROP TABLE facts; DROP TABLE events"); err != nil {
+	if _, err := s.db.Pool().Exec("DROP TABLE amber_facts; DROP TABLE amber_events"); err != nil {
 		t.Fatal(err)
 	}
 	for name, call := range calls {
