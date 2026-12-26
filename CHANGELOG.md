@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+Released as `v0.4.0`.
+
 ### Added
 
 - `New` keeps facts in a PostgreSQL or SQLite database that the program owns, in tables with a prefix of its choice; `Store.CreateTables` and `Store.Schema` create them. `OpenWith` is `Open` with `Options`.
