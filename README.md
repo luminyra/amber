@@ -29,8 +29,9 @@ suits thousands of facts in each, not millions. Search large collections of
 documents with [lore](https://github.com/luminyra/lore).
 
 A vector takes one byte for each dimension. `Options.History` bounds the earlier
-versions of each fact, 20 by default. Run `Purge` from time to time to delete
-expired facts, and `DeleteScope` when a user leaves.
+versions of each fact, 20 by default, and `Options.MaxFacts` the facts and the
+candidates of each scope, without a limit by default. Run `Purge` from time to
+time to delete expired facts, and `DeleteScope` when a user leaves.
 
 `Open` applies the migrations and turns on SQLite's WAL mode. Keep the file in
 a private directory. Stop writers and close the Store before backing up or
@@ -52,6 +53,9 @@ hits, err := store.Search(ctx, amber.Query{
 	Budget:    2000, // code points
 })
 ```
+
+`Snapshot` reads several scopes in one statement, to list and search them
+without reading the database again.
 
 ## Review
 

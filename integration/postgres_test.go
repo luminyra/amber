@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,6 +177,44 @@ func TestConcurrentWriters(t *testing.T) {
 	for _, s := range []*amber.Store{a, b} {
 		if l, err := s.List(t.Context(), team, "u"); err != nil || len(l) != writers*facts {
 			t.Fatal(len(l), err)
+		}
+	}
+}
+
+// TestCrowd has writers and readers in two processes at once: every fact
+// arrives once, limits hold, and nobody waits for ever.
+func TestCrowd(t *testing.T) {
+	a, b := stores(t, amber.Options{MaxFacts: 25})
+	shared := amber.Scope{App: "app", Kind: amber.Project, ID: "crowd"}
+	var wg sync.WaitGroup
+	var stored atomic.Int64
+	for i := range 40 {
+		s := []*amber.Store{a, b}[i%2]
+		wg.Go(func() {
+			own := amber.Scope{App: "app", Kind: amber.Personal, ID: fmt.Sprint("u", i%10)}
+			switch _, err := s.Remember(t.Context(), shared, fact(fmt.Sprint("k", i), fmt.Sprint("s", i), "a shared fact")); {
+			case err == nil:
+				stored.Add(1)
+			case !errors.Is(err, amber.ErrFull):
+				t.Error(err)
+			}
+			for range 5 {
+				// Scopes in either order.
+				scopes := []amber.Scope{shared, own}
+				if i%3 == 0 {
+					scopes = []amber.Scope{own, shared}
+				}
+				if _, err := s.Snapshot(t.Context(), "u", scopes...); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, s := range []*amber.Store{a, b} {
+		n, err := s.Snapshot(t.Context(), "u", shared)
+		if err != nil || len(n.List(shared)) != 25 || stored.Load() != 25 {
+			t.Fatal(stored.Load(), err)
 		}
 	}
 }

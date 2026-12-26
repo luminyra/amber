@@ -3,7 +3,6 @@ package amber
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/luminyra/cask"
@@ -54,28 +53,36 @@ func (s *Store) proposed(ctx context.Context, scope int64, f Fact, current int64
 	return known, nil
 }
 
-// Candidates returns what waits for a decision in a scope, oldest first. It
-// is for the host: it does not check who may see them.
-func (s *Store) Candidates(ctx context.Context, sc Scope) ([]Candidate, error) {
-	ns, err := sc.Namespace()
-	if err != nil {
-		return nil, err
+// Candidates returns what waits for a decision in some scopes, oldest first.
+// It is for the host: it does not check who may see them.
+func (s *Store) Candidates(ctx context.Context, scopes ...Scope) ([]Candidate, error) {
+	names := make([]string, len(scopes))
+	of := map[string]Scope{}
+	for i, sc := range scopes {
+		ns, err := sc.Namespace()
+		if err != nil {
+			return nil, err
+		}
+		names[i], of[ns] = ns, sc
+	}
+	if len(scopes) == 0 {
+		return nil, nil
 	}
 	type event struct {
-		Name      string
-		Candidate []byte
-		Created   int64
-		Current   int64
+		Scope, Name string
+		Candidate   []byte
+		Created     int64
+		Current     int64
 	}
 	var out []Candidate
-	for e, err := range s.db.All[event](ctx, `SELECT e.name, e.candidate, e.created, COALESCE(f.version, 0) AS current FROM `+s.events+` e
-LEFT JOIN `+s.facts+` f ON f.scope = e.scope AND f.name = e.name
-WHERE e.scope = `+s.scopeID()+` AND e.candidate IS NOT NULL ORDER BY e.created, e.source`, cask.Args{"scope": ns}) {
+	for e, err := range s.db.All[event](ctx, `SELECT s.name AS scope, e.name, e.candidate, e.created, COALESCE(f.version, 0) AS current FROM `+s.scopes+` s
+JOIN `+s.events+` e ON e.scope = s.id LEFT JOIN `+s.facts+` f ON f.scope = e.scope AND f.name = e.name
+WHERE s.name IN (@scopes) AND e.candidate IS NOT NULL ORDER BY e.created, s.name, e.source`, cask.Args{"scopes": names}) {
 		if err != nil {
 			return nil, err
 		}
 		if f, ok := decode(e.Name, e.Candidate); ok {
-			out = append(out, Candidate{Scope: sc, Fact: f, Current: e.Current, Created: when(e.Created)})
+			out = append(out, Candidate{Scope: of[e.Scope], Fact: f, Current: e.Current, Created: when(e.Created)})
 		}
 	}
 	return out, nil
@@ -194,19 +201,11 @@ UNION ALL SELECT version, data, updated FROM `+s.revisions+` WHERE scope = `+s.s
 // List returns the facts of a scope that principal may see and that have
 // not expired, newest first, of the given kinds or of all.
 func (s *Store) List(ctx context.Context, sc Scope, principal string, kinds ...string) ([]Entry, error) {
-	if !valid(principal) {
-		return nil, ErrInvalid
-	}
-	items, err := s.visible(ctx, sc, principal, kinds, nil, false)
+	n, err := s.snapshot(ctx, principal, []Scope{sc}, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Entry, len(items))
-	for i, it := range items {
-		out[i] = it.Entry
-	}
-	slices.SortFunc(out, newest)
-	return out, nil
+	return n.List(sc, kinds...), nil
 }
 
 // InvalidRecord identifies quarantined rows without returning their text.

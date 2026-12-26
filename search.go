@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,14 +21,20 @@ import (
 
 // view is the copy of one scope that searches run on.
 type view struct {
+	// slow is held while the scope is first read or its vectors are made, so
+	// that one search does it for all. It is taken before mu, which nobody
+	// holds while waiting for something else.
+	slow chan struct{}
+
 	mu    sync.Mutex
+	read  bool  // whether the scope was read at all
 	seq   int64 // the last change it holds
 	items map[string]*item
 	bytes int64 // roughly what the items take
 
 	// The Store's mu guards these.
-	ns   string
-	size int64 // bytes when last counted
+	ns   string // does not change
+	size int64  // bytes when last counted
 	elem *list.Element
 }
 
@@ -70,6 +77,16 @@ func termID(term string) uint32 {
 	return h
 }
 
+func newView(ns string) *view {
+	return &view{ns: ns, items: map[string]*item{}, slow: make(chan struct{}, 1)}
+}
+
+func (v *view) wasRead() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.read
+}
+
 func (it *item) has(term uint32) bool {
 	_, ok := slices.BinarySearch(it.terms, term)
 	return ok
@@ -80,7 +97,7 @@ func (s *Store) view(ns string) *view {
 	defer s.mu.Unlock()
 	v := s.views[ns]
 	if v == nil {
-		v = &view{ns: ns, items: map[string]*item{}}
+		v = newView(ns)
 		v.elem = s.order.PushFront(v)
 		s.views[ns] = v
 	}
@@ -88,7 +105,8 @@ func (s *Store) view(ns string) *view {
 	return v
 }
 
-// count notes the size of a view, and lets go of others that are too much.
+// count notes the size of a view, whose mu the caller holds, and lets go of
+// others that are too much.
 func (s *Store) count(v *view) {
 	size := v.bytes + 500
 	s.mu.Lock()
@@ -134,9 +152,33 @@ func (s *Store) Rebuild(context.Context) error {
 	return nil
 }
 
-// refresh reads what changed in the scope since the view last did.
-func (s *Store) refresh(ctx context.Context, v *view, sc Scope, ns string) error {
+// opened is a scope whose view is being read.
+type opened struct {
+	*view
+	scope Scope
+	ns    string
+}
+
+// refresh reads what changed in the scopes since their views last did, in
+// one statement. Several may do so at once: the latest wins.
+func (s *Store) refresh(ctx context.Context, views []opened) error {
+	for _, v := range views {
+		if v.wasRead() {
+			continue
+		}
+		select {
+		case v.slow <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if v.wasRead() {
+			<-v.slow // Another search did it meanwhile.
+			continue
+		}
+		defer func() { <-v.slow }()
+	}
 	type row struct {
+		N            int
 		Seq, Cleared int64
 		Name         string
 		factRow
@@ -146,36 +188,73 @@ func (s *Store) refresh(ctx context.Context, v *view, sc Scope, ns string) error
 	if s.opts.Embedder != nil {
 		vector = "f.vector"
 	}
-	// One row at least, if the scope exists.
-	rows, err := s.db.List[row](ctx, `SELECT s.seq, s.cleared, COALESCE(f.name, '') AS name, COALESCE(f.version, 0) AS version, f.data, COALESCE(f.updated, 0) AS updated, `+vector+` AS vector
-FROM `+s.scopes+` s LEFT JOIN `+s.facts+` f ON f.scope = s.id AND f.changed > @seq WHERE s.name = @scope`, cask.Args{"scope": ns, "seq": v.seq})
-	if err != nil || len(rows) == 0 {
+	var parts []string
+	args := cask.Args{}
+	for i, v := range views {
+		v.mu.Lock()
+		seq := v.seq
+		v.mu.Unlock()
+		n := strconv.Itoa(i)
+		// One row at least, if the scope exists.
+		parts = append(parts, `SELECT `+n+` AS n, s.seq, s.cleared, COALESCE(f.name, '') AS name, COALESCE(f.version, 0) AS version, f.data, COALESCE(f.updated, 0) AS updated, `+vector+` AS vector
+FROM `+s.scopes+` s LEFT JOIN `+s.facts+` f ON f.scope = s.id AND f.changed > @seq`+n+` WHERE s.name = @scope`+n)
+		args["scope"+n], args["seq"+n] = v.ns, seq
+	}
+	rows, err := s.db.List[row](ctx, strings.Join(parts, "\nUNION ALL "), args)
+	if err != nil {
 		return err
 	}
-	if rows[0].Cleared > v.seq {
-		clear(v.items)
-		v.bytes = 0
-	}
-	v.seq = rows[0].Seq
-	tag := s.tag()
+	of := make([][]row, len(views))
 	for _, r := range rows {
-		v.remove(r.Name)
-		if r.Data == nil {
-			continue
+		of[r.N] = append(of[r.N], r)
+	}
+	tag := s.tag()
+	for i, v := range views {
+		v.mu.Lock()
+		v.read = true
+		// The rows have all changes since a point that the view has reached,
+		// so they bring it up to date, unless it is further already.
+		if rows := of[i]; len(rows) > 0 && rows[0].Seq > v.seq {
+			if rows[0].Cleared > v.seq {
+				clear(v.items)
+				v.bytes = 0
+			}
+			v.seq = rows[0].Seq
+			for _, r := range rows {
+				v.remove(r.Name)
+				if r.Data == nil {
+					continue
+				}
+				e, ok := r.entry(v.scope, r.Name)
+				if !ok || check(v.ns, e.Fact) != nil {
+					continue // Inspect reports it.
+				}
+				it := &item{Entry: e, vector: decodeVector(tag, r.Vector)}
+				for _, t := range lore.Terms(e.Key + "\n" + e.Text) {
+					it.terms = append(it.terms, termID(t))
+				}
+				slices.Sort(it.terms)
+				it.terms = slices.Clip(it.terms)
+				v.put(it)
+			}
+			s.count(v.view)
 		}
-		e, ok := r.entry(sc, r.Name)
-		if !ok || check(ns, e.Fact) != nil {
-			continue // Inspect reports it.
-		}
-		it := &item{Entry: e, vector: decodeVector(tag, r.Vector)}
-		for _, t := range lore.Terms(e.Key + "\n" + e.Text) {
-			it.terms = append(it.terms, termID(t))
-		}
-		slices.Sort(it.terms)
-		it.terms = slices.Clip(it.terms)
-		v.put(it)
+		v.mu.Unlock()
 	}
 	return nil
+}
+
+// missing returns the facts that have no vector yet.
+func (v *view) missing(now time.Time) []*item {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var out []*item
+	for _, it := range v.items {
+		if it.vector == nil && !it.expired(now) {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 // embedBatch is how many texts one call of the embedder gets.
@@ -184,12 +263,16 @@ const embedBatch = 64
 // embed makes the vectors that the view lacks and keeps them with their
 // facts. Two processes may make the same one, which does no harm.
 func (s *Store) embed(ctx context.Context, v *view, ns string) error {
-	var missing []*item
-	for _, it := range v.items {
-		if it.vector == nil && !it.expired(s.opts.Now()) {
-			missing = append(missing, it)
-		}
+	if len(v.missing(s.opts.Now())) == 0 {
+		return nil
 	}
+	select {
+	case v.slow <- struct{}{}:
+		defer func() { <-v.slow }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	missing := v.missing(s.opts.Now()) // Now that others are done.
 	// In order, so that two processes do not wait for each other.
 	slices.SortFunc(missing, func(a, b *item) int { return cmp.Compare(a.Key, b.Key) })
 	tag := s.tag()
@@ -213,11 +296,16 @@ func (s *Store) embed(ctx context.Context, v *view, ns string) error {
 		}); err != nil {
 			return err
 		}
+		v.mu.Lock()
 		for i, it := range batch {
-			with := *it
-			with.vector = vectors[i]
-			v.put(&with)
+			if v.items[it.Key] == it { // Else it changed.
+				with := *it
+				with.vector = vectors[i]
+				v.put(&with)
+			}
 		}
+		s.count(v)
+		v.mu.Unlock()
 	}
 	return nil
 }
@@ -244,36 +332,79 @@ func (s *Store) vectors(ctx context.Context, texts []string) ([][]int8, error) {
 
 func (e Entry) expired(now time.Time) bool { return !e.Expires.IsZero() && !now.Before(e.Expires) }
 
-// visible returns the facts of a scope that principal may see now.
-func (s *Store) visible(ctx context.Context, sc Scope, principal string, kinds, except []string, vectors bool) ([]*item, error) {
-	ns, err := sc.Namespace()
-	if err != nil {
-		return nil, err
+// Snapshot is what a principal may see in some scopes at one moment. Lists
+// and searches of it do not read the database again. It is safe for
+// concurrent use.
+type Snapshot struct {
+	store     *Store
+	principal string
+	items     map[Scope][]*item
+}
+
+// Snapshot reads scopes for principal, a trusted identity from the host, in
+// one statement. Use it to list and search the same scopes together.
+func (s *Store) Snapshot(ctx context.Context, principal string, scopes ...Scope) (*Snapshot, error) {
+	return s.snapshot(ctx, principal, scopes, s.opts.Embedder != nil)
+}
+
+func (s *Store) snapshot(ctx context.Context, principal string, scopes []Scope, vectors bool) (*Snapshot, error) {
+	if !valid(principal) || principal == lore.Public || len(scopes) == 0 {
+		return nil, ErrInvalid
 	}
-	v := &view{items: map[string]*item{}}
-	if s.db.TxOf(ctx) == nil {
-		v = s.view(ns)
-	} // Else the caller's transaction may roll back what it sees: read it apart.
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	defer s.count(v) // Before the unlock: it reads the size.
-	if err := s.refresh(ctx, v, sc, ns); err != nil {
-		return nil, err
-	}
-	if vectors {
-		if err := s.embed(ctx, v, ns); err != nil {
-			s.report(err)
+	out := &Snapshot{store: s, principal: principal, items: map[Scope][]*item{}}
+	var views []opened
+	for _, sc := range scopes {
+		ns, err := sc.Namespace()
+		if err != nil {
+			return nil, err
 		}
+		if _, twice := out.items[sc]; !twice {
+			out.items[sc] = nil
+			views = append(views, opened{scope: sc, ns: ns})
+		}
+	}
+	// In order, so that two snapshots do not wait for each other.
+	slices.SortFunc(views, func(a, b opened) int { return cmp.Compare(a.ns, b.ns) })
+	for i, v := range views {
+		if s.db.TxOf(ctx) == nil {
+			views[i].view = s.view(v.ns)
+		} else {
+			// The caller's transaction may roll back what it sees: read it apart.
+			views[i].view = newView(v.ns)
+		}
+	}
+	if err := s.refresh(ctx, views); err != nil {
+		return nil, err
 	}
 	now := s.opts.Now()
-	var out []*item
-	for _, it := range v.items {
-		if slices.Contains(it.Visible, principal) && !it.expired(now) &&
-			(len(kinds) == 0 || slices.Contains(kinds, it.Kind)) && !slices.Contains(except, it.Kind) {
-			out = append(out, it)
+	for _, v := range views {
+		if vectors {
+			if err := s.embed(ctx, v.view, v.ns); err != nil {
+				s.report(err)
+			}
 		}
+		v.mu.Lock()
+		for _, it := range v.items {
+			if slices.Contains(it.Visible, principal) && !it.expired(now) {
+				out.items[v.scope] = append(out.items[v.scope], it)
+			}
+		}
+		v.mu.Unlock()
 	}
 	return out, nil
+}
+
+// List returns the facts of a scope, newest first, of the given kinds or of
+// all. A scope that is not in the snapshot has none.
+func (n *Snapshot) List(sc Scope, kinds ...string) []Entry {
+	out := []Entry{}
+	for _, it := range n.items[sc] {
+		if len(kinds) == 0 || slices.Contains(kinds, it.Kind) {
+			out = append(out, it.Entry)
+		}
+	}
+	slices.SortFunc(out, newest)
+	return out
 }
 
 func (s *Store) report(err error) {
@@ -311,16 +442,37 @@ type Hit struct {
 // far behind the best one are left out. With an Embedder it also finds facts
 // of similar meaning. Key counts as text.
 func (s *Store) Search(ctx context.Context, q Query) ([]Hit, error) {
-	if len(q.Scopes) == 0 || !valid(q.Principal) || q.Principal == lore.Public || !valid(q.Text) || q.Limit < 0 || q.Budget < 0 {
+	if !q.valid() {
 		return nil, ErrInvalid
 	}
+	n, err := s.Snapshot(ctx, q.Principal, q.Scopes...)
+	if err != nil {
+		return nil, err
+	}
+	return n.Search(ctx, q)
+}
+
+func (q Query) valid() bool { return valid(q.Text) && q.Limit >= 0 && q.Budget >= 0 }
+
+// Search is [Store.Search] in the snapshot. Without Query.Scopes it searches
+// all of it, and others than the snapshot's have no facts. Query.Principal
+// may be empty, and is otherwise that of the snapshot. Only the Embedder, if
+// there is one, is asked again.
+func (n *Snapshot) Search(ctx context.Context, q Query) ([]Hit, error) {
+	if !q.valid() || q.Principal != "" && q.Principal != n.principal {
+		return nil, ErrInvalid
+	}
+	s := n.store
 	var items []*item
-	for _, sc := range q.Scopes {
-		found, err := s.visible(ctx, sc, q.Principal, q.Kinds, q.Except, s.opts.Embedder != nil)
-		if err != nil {
-			return nil, err
+	for sc, l := range n.items {
+		if len(q.Scopes) > 0 && !slices.Contains(q.Scopes, sc) {
+			continue
 		}
-		items = append(items, found...)
+		for _, it := range l {
+			if (len(q.Kinds) == 0 || slices.Contains(q.Kinds, it.Kind)) && !slices.Contains(q.Except, it.Kind) {
+				items = append(items, it)
+			}
+		}
 	}
 	if len(items) == 0 {
 		return nil, nil

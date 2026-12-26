@@ -14,6 +14,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Store.Propose`, `Candidates`, `Accept` and `Reject` hold facts for review.
 - `Store.History` returns the earlier versions of a fact, `Store.Get` one fact and `Store.List` those of a scope.
 - `Fact.Kind` labels a fact.
+- `Store.Snapshot` reads several scopes in one statement, to list and search them without reading the database again. `Search` reads all its scopes in one statement too.
+- `Options.MaxFacts` limits the facts, and the candidates, of a scope. More are refused with `ErrFull`.
 - `Store.Purge` deletes expired facts, and `Store.DeleteScope` everything in a scope.
 - `Options.Cache` bounds the memory that searches use, 256 MiB by default, and `Options.History` the earlier versions of each fact, 20 by default.
 

@@ -38,6 +38,7 @@ var (
 	ErrPending   = errors.New("amber: conflicting source requires confirmation")
 	ErrNotFound  = errors.New("amber: no such fact or candidate")
 	ErrRejected  = errors.New("amber: rejected before")
+	ErrFull      = errors.New("amber: the scope holds as many facts as it may")
 )
 
 // Scope names whose facts a call reads or writes: the App, a Kind
@@ -92,6 +93,10 @@ type Options struct {
 	// History is how many earlier versions of a fact to keep, 20 by default.
 	// Negative keeps none.
 	History int
+	// MaxFacts is the most facts a scope may hold, and the most candidates.
+	// Another new one is refused with ErrFull; changes to facts are not.
+	// Expired facts count until Purge. Zero is no limit.
+	MaxFacts int
 	// Cache is roughly how many bytes of facts to hold in memory, 256 MiB by
 	// default. The scopes that were not searched for longest go first.
 	Cache int64
@@ -323,6 +328,11 @@ func (s *Store) write(ctx context.Context, sc Scope, f Fact, expected int64, m m
 		if !pending && v != expected {
 			return ErrConflict
 		}
+		if pending || v == 0 {
+			if err := s.room(ctx, at.ID, pending); err != nil {
+				return err
+			}
+		}
 		now := s.opts.Now().UnixMicro()
 		var candidate []byte
 		if pending {
@@ -360,6 +370,23 @@ ON CONFLICT (scope, name) DO UPDATE SET version = excluded.version, data = exclu
 		return v, ErrPending
 	}
 	return v, nil
+}
+
+// room fails with ErrFull when the scope can take no other fact, or no other
+// candidate. Its writers wait for one another, so the count holds.
+func (s *Store) room(ctx context.Context, scope int64, candidate bool) error {
+	if s.opts.MaxFacts <= 0 {
+		return nil
+	}
+	from := s.facts + ` WHERE scope = @scope AND data IS NOT NULL`
+	if candidate {
+		from = s.events + ` WHERE scope = @scope AND candidate IS NOT NULL`
+	}
+	n, err := s.db.Get[int](ctx, `SELECT COUNT(*) FROM `+from, cask.Args{"scope": scope})
+	if err == nil && n >= s.opts.MaxFacts {
+		err = ErrFull
+	}
+	return err
 }
 
 // archive copies the current version of a fact to its history, and drops the
