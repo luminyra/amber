@@ -22,7 +22,7 @@ vet: ## Run static analysis
 	cd integration && $(GO) vet -tags=integration ./...
 
 fix: ## Fail if go fix would change a file (the CI gate)
-	@out=$$($(GO) fix -diff ./...); if [ -n "$$out" ]; then printf '%s\n' "$$out"; exit 1; fi
+	@out=$$($(GO) fix -diff ./...) || exit 1; if [ -n "$$out" ]; then printf '%s\n' "$$out"; exit 1; fi
 
 test: ## Run randomized race tests
 	$(GO) test -race -shuffle=on -count=1 ./...
