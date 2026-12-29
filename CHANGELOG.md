@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-29
+
+Released as `v0.4.1`.
+
+### Dependencies
+
+- [`amber`](https://github.com/luminyra/amber/compare/v0.4.0...v0.4.1) updates its Go module dependencies, including `cask v0.8.1`.
+
 ## [0.4.0] - 2026-12-27
 
 Released as `v0.4.0`.
