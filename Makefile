@@ -11,7 +11,8 @@ fmt: ## Format Go files
 	gofmt -w .
 
 fmt-check: ## Check formatting
-	@test -z "$$(gofmt -l .)"
+	@files="$$(gofmt -l .)" || exit 1; \
+	test -z "$$files" || { echo "Run gofmt on:"; echo "$$files"; exit 1; }
 
 tidy: ## Verify module metadata against the published dependencies
 	$(GO) mod tidy -diff
